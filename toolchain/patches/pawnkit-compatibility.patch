@@ -451,3 +451,451 @@
 +		}
 +	}
 +}
+--- a/vendor/github.com/pawnkit/pawn-analysis/analysis.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/analysis.go
+@@ -76,6 +76,7 @@ type Result struct {
+ 	reuseLocalSemantics  bool
+ 	conditionalMacroEnds map[int]int
+ 	revision             string
++	rootMacroSpans       []preprocess.ByteRange
+ }
+ 
+ // Analyze runs the shared per-file pipeline.
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/compact_result.go
+@@ -0,0 +1,57 @@
++package analysis
++
++import "github.com/pawnkit/pawn-analysis/preprocess"
++
++// RootMacroSpans returns the root invocation spans in expanded token origin
++// chains. Empty replacements have no origins. Treat the result as read-only.
++func (r *Result) RootMacroSpans() []preprocess.ByteRange {
++	if r == nil || r.Preprocess == nil {
++		return nil
++	}
++	if r.rootMacroSpans != nil {
++		return r.rootMacroSpans
++	}
++	seen := make(map[preprocess.ByteRange]struct{})
++	spans := make([]preprocess.ByteRange, 0)
++	for _, item := range r.Preprocess.ExpandedTokens {
++		for origin := item.Origin; origin != nil; origin = origin.Parent {
++			span := origin.Span
++			if origin.Macro == "" || span.File != 0 {
++				continue
++			}
++			key := preprocess.ByteRange{Start: span.Start.Offset, End: span.End.Offset}
++			if _, ok := seen[key]; !ok {
++				seen[key] = struct{}{}
++				spans = append(spans, key)
++			}
++		}
++	}
++	return spans
++}
++
++// WithoutExpandedSyntax keeps source syntax, both symbol tables, diagnostics
++// and semantic caches. Call only on a completed analysis. The returned result
++// can be passed as Previous, but its expansion must be built again.
++func (r *Result) WithoutExpandedSyntax() *Result {
++	if r == nil || r.Preprocess == nil || r.rootMacroSpans != nil {
++		return r
++	}
++	out := *r
++	out.rootMacroSpans = r.RootMacroSpans()
++	out.ExpandedParse = nil
++	out.revision = "" // Prevent trivia-only edits from reusing a partial expansion.
++	pre := *r.Preprocess
++	pre.ExpandedSource = nil
++	pre.ExpandedTokens = nil
++	// The compact source tree retains all token offsets and trivia. Lint
++	// can expand those on demand, so the full lexer view need not stay live.
++	if out.Parse != nil && len(out.Parse.Tokens) == len(pre.OriginalTokens) && len(pre.Files) > 0 {
++		pre.OriginalTokens = nil
++		pre.Files = append([]preprocess.FileInfo(nil), pre.Files...)
++		for i := range pre.Files {
++			pre.Files[i].Tokens = nil
++		}
++	}
++	out.Preprocess = &pre
++	return &out
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/compact_result_test.go
+@@ -0,0 +1,75 @@
++package analysis_test
++
++import (
++	"context"
++	"errors"
++	"reflect"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++func TestCompactAnalysisKeepsOriginsAndRebuildsExpansion(t *testing.T) {
++	opts := analysis.Options{URI: source.FileURI("main.pwn"), Revision: "test", RetainExpanded: true, Includes: preprocess.MapResolver{
++		"definitions.inc": []byte("#define TWO 2\n#define DOUBLE(%0) ((%0) * TWO)\n"),
++	}}
++	src := "#include \"definitions.inc\"\nmain() { return DOUBLE(1); }\n"
++	full := analysis.Analyze([]byte(src), opts)
++	compact := full.WithoutExpandedSyntax()
++	if compact.ExpandedParse != nil || compact.Preprocess.ExpandedTokens != nil ||
++		compact.Preprocess.ExpandedSource != nil || compact.Preprocess.OriginalTokens != nil {
++		t.Fatal("snapshot retained full syntax")
++	}
++	if len(full.Preprocess.Files) < 2 || len(full.Preprocess.Files[0].Tokens) == 0 || len(full.Preprocess.ExpandedTokens) == 0 {
++		t.Fatal("original analysis was modified")
++	}
++	for _, f := range compact.Preprocess.Files {
++		if f.Tokens != nil {
++			t.Fatalf("retained lexer tokens for %s", f.URI)
++		}
++	}
++	if compact.Parse != full.Parse || compact.ExpandedSymbols != full.ExpandedSymbols ||
++		len(compact.RootMacroSpans()) == 0 || !reflect.DeepEqual(compact.RootMacroSpans(), full.RootMacroSpans()) {
++		t.Fatal("source syntax, navigation or macro origins lost")
++	}
++	for _, text := range []string{src, src + "// trivia\n", src + "stock Extra() {return TWO;}\n"} {
++		fresh := analysis.Analyze([]byte(text), opts)
++		edited := opts
++		edited.Previous = compact
++		edited.ReuseCompatibleExpansion = true
++		next := analysis.Analyze([]byte(text), edited)
++		if len(next.Preprocess.ExpandedTokens) == 0 || !reflect.DeepEqual(next.Preprocess.ExpandedSource, fresh.Preprocess.ExpandedSource) ||
++			!reflect.DeepEqual(next.Diagnostics, fresh.Diagnostics) || !reflect.DeepEqual(next.RootMacroSpans(), fresh.RootMacroSpans()) {
++			t.Fatal("partial expansion reused for edit")
++		}
++	}
++}
++
++func TestSourceIndexMatchesOriginalSymbols(t *testing.T) {
++	includes := preprocess.MapResolver{"api.inc": []byte("#define FLAG 1\n#define HASH<%0> 1\nnative External();\n")}
++	opts := analysis.Options{URI: source.FileURI("other.pwn"), Includes: includes}
++	text := []byte("#include \"api.inc\"\nstock Other(value) { switch(value) { case HASH<Next page>: return External(); } return FLAG; }\n")
++	full := analysis.Analyze(text, opts)
++	index, err := analysis.IndexSourceContext(context.Background(), text, opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(index.Symbols.Symbols) == 0 || !reflect.DeepEqual(index.Symbols.Symbols, full.Symbols.Symbols) ||
++		!reflect.DeepEqual(index.Symbols.References, full.Symbols.References) {
++		t.Fatal("navigation changed")
++	}
++	if index.Parse != nil || index.ExpandedParse != nil || len(index.Preprocess.Files) != 1 || index.Preprocess.ExpandedTokens != nil {
++		t.Fatal("navigation retained a full analysis")
++	}
++	limited := preprocess.Run(text, preprocess.Options{Resolver: includes, RootOutputOnly: true, MaxOutputTokens: 1})
++	if !limited.Truncated || len(limited.ExpandedSource) != 0 {
++		t.Fatal("included tokens must still count toward the output limit")
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := analysis.IndexSourceContext(ctx, text, opts); !errors.Is(err, context.Canceled) {
++		t.Fatalf("cancel: %v", err)
++	}
++}
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
+@@ -28,15 +28,16 @@ func (e *engine) diag(f *frame, code Code, severity diagnostic.Severity, message
+ }
+ 
+ func (e *engine) collectRestOfLine(f *frame) []token.Token {
+-	var out []token.Token
++	start := f.pos
+ 	for !f.atEnd() {
+-		t := f.advance()
+-		out = append(out, t)
+-		if endsLine(t) {
++		f.advance()
++		if f.lineStart {
+ 			break
+ 		}
+ 	}
+-	return out
++	// Directive handlers read the frame's tokens. Cap the slice at the
++	// line boundary so an append cannot overwrite the next directive.
++	return f.toks[start:f.pos:f.pos]
+ }
+ 
+ func (e *engine) handleDirectiveLine(f *frame) {
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
+@@ -29,6 +29,9 @@ type Options struct {
+ 	MaxConditionalDepth int
+ 	MaxIncludeDepth     int
+ 	MaxOutputTokens     int
++	// RootOutputOnly still processes includes and counts their expansion
++	// against the output limit, but omits their emitted text and tokens.
++	RootOutputOnly bool
+ }
+ 
+ const (
+@@ -321,6 +324,7 @@ type engine struct {
+ 	stopped      bool
+ 	includeStack map[string]int
+ 	condition    *conditionExpansion
++	captures     []ptok
+ 
+ 	depthLimitWarned bool
+ }
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/expand.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/expand.go
+@@ -54,6 +54,9 @@ func (e *engine) appendOut(t ptok) {
+ 		e.condition.tokens = append(e.condition.tokens, t)
+ 		return
+ 	}
++	if e.opts.RootOutputOnly && len(e.includeStack) != 0 {
++		return
++	}
+ 	if len(e.expandedBuf) > 0 {
+ 		e.expandedBuf = append(e.expandedBuf, ' ')
+ 	}
+@@ -217,7 +220,7 @@ func substituteParams(m Macro, args [][]ptok, inv token.Span) []ptok {
+ 	if m.textualBody {
+ 		return substituteText(m, args, inv)
+ 	}
+-	var out []ptok
++	out := make([]ptok, 0, len(m.Body))
+ 	for _, bt := range m.Body {
+ 		if bt.Kind == token.MacroParam {
+ 			if idx, isParam := parseParamIndex(bt.text); isParam {
+@@ -352,9 +355,9 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+ 		if t.Kind == token.Identifier && !hide[t.text] {
+ 			if m, ok := e.macros.lookup(t.text); ok {
+ 				if m.pattern != nil {
+-					args, consumed, matched := matchPattern(m, func(index int) (ptok, bool) {
++					args, consumed, matched := e.matchPattern(m, func(index int) (ptok, bool) {
+ 						return cursor.peek(index, true)
+-					}, e.pollCancellation)
++					})
+ 					if matched {
+ 						last, _ := cursor.peek(consumed-1, true)
+ 						inv := e.consumeNested(f, cursor, t, last, consumed)
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
+@@ -10,11 +10,14 @@ import (
+ // matchPattern works on token accessors so scanning an invocation never copies
+ // the remaining file. Captures stop at their next literal delimiter, with nested
+ // groups and quoted tokens kept intact. Failed matches consume no source.
+-func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([][]ptok, int, bool) {
++// Captures borrow the engine's scratch space until the next match. Both
++// callers substitute them into independent tokens before recursive expansion.
++func (e *engine) matchPattern(m Macro, at func(int) (ptok, bool)) ([][]ptok, int, bool) {
++	e.captures = e.captures[:0]
+ 	args := make([][]ptok, m.ParamCount)
+ 	position := 0
+ 	for index := 0; index < len(m.pattern.tokens); index++ {
+-		if cancelled() {
++		if e.pollCancellation() {
+ 			return nil, 0, false
+ 		}
+ 		pattern := m.pattern.tokens[index]
+@@ -23,10 +26,10 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+ 				return nil, 0, false
+ 			}
+ 			delimiter := m.pattern.tokens[index+1]
+-			var captured []ptok
++			start := len(e.captures)
+ 			var stack []token.Kind
+ 			for {
+-				if cancelled() {
++				if e.pollCancellation() {
+ 					return nil, 0, false
+ 				}
+ 				item, ok := at(position)
+@@ -49,10 +52,11 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+ 					}
+ 					stack = stack[:len(stack)-1]
+ 				}
+-				captured = append(captured, item)
++				e.captures = append(e.captures, item)
+ 				position++
+ 			}
+-			args[m.ParamSlots[label]] = captured
++			end := len(e.captures)
++			args[m.ParamSlots[label]] = e.captures[start:end:end]
+ 			continue
+ 		}
+ 		item, ok := at(position)
+@@ -69,13 +73,13 @@ func samePatternToken(a, b ptok) bool {
+ }
+ 
+ func (e *engine) expandPatternAt(f *frame, name token.Token, m Macro) bool {
+-	args, consumed, ok := matchPattern(m, func(index int) (ptok, bool) {
++	args, consumed, ok := e.matchPattern(m, func(index int) (ptok, bool) {
+ 		at := f.pos + index
+ 		if at >= len(f.toks) || endsLine(f.toks[at-1]) {
+ 			return ptok{}, false
+ 		}
+ 		return toPtok(f.source, f.toks[at], f.fileIndex), true
+-	}, e.pollCancellation)
++	})
+ 	if !ok {
+ 		return false
+ 	}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern_memory_test.go
+@@ -0,0 +1,32 @@
++package preprocess_test
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++)
++
++func TestNestedPatternCapturesStayIndependent(t *testing.T) {
++	const source = `#define Pair[%0,%1] Join(%1, %0, %1)
++#define Item[%0] Value(%0)
++Pair[Item[f(a,b)],other]
++Pair[missing
++Pair[last,Item[short]]
++`
++	result := preprocess.Run([]byte(source), preprocess.Options{})
++	const want = "Join ( other , Value ( f ( a , b ) ) , other ) Pair [ missing Join ( Value ( short ) , last , Value ( short ) )"
++	if got := string(result.ExpandedSource); got != want {
++		t.Fatalf("expanded source = %q, want %q", got, want)
++	}
++}
++
++func BenchmarkPatternCaptures(b *testing.B) {
++	const macro = "#define Pair[%0,%1] Join(%1, %0, %1)\n"
++	const calls = "Pair[one(1,2),two(3,4)]\nPair[failed(x,y),no_end(x,y)\n"
++	source := []byte(macro + strings.Repeat(calls, 100))
++	b.ReportAllocs()
++	for b.Loop() {
++		preprocess.Run(source, preprocess.Options{})
++	}
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/source_index.go
+@@ -0,0 +1,38 @@
++package analysis
++
++import (
++	"context"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawn-analysis/symbol"
++	parser "github.com/pawnkit/pawn-parser"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++// IndexSourceContext builds the original symbol table for navigation in an
++// unopened program. It uses the same include environment and source parser
++// hints as AnalyzeContext without keeping an expansion for each program.
++func IndexSourceContext(ctx context.Context, text []byte, opts Options) (*Result, error) {
++	registry := source.NewRegistry()
++	file := registry.Intern(opts.URI)
++	pre, err := preprocess.RunContext(ctx, text, preprocess.Options{
++		URI: opts.URI.String(), Resolver: opts.Includes, Predefined: opts.Predefined, TokenCache: opts.TokenCache,
++		MaxOutputTokens: opts.MaxOutputTokens, RootOutputOnly: true,
++	})
++	if err != nil {
++		return nil, err
++	}
++	parsed, err := parser.ParseTokensCompactContextWithRetention(ctx, text, pre.OriginalTokens, pre.OriginalCompactTokens, pre.OriginalTrivia,
++		parser.ParseOptions{CaseMacroEnds: originalCaseMacroEnds(pre), ConditionalMacroEnds: originalConditionalMacroEnds(pre)})
++	if err != nil {
++		return nil, err
++	}
++	table, err := symbol.BuildContext(ctx, parsed.Syntax(), file)
++	if err != nil {
++		return nil, err
++	}
++	return &Result{
++		File: file, Registry: registry, Symbols: table,
++		Preprocess: &preprocess.Result{Source: text, Files: []preprocess.FileInfo{{URI: opts.URI.String(), Content: text}}},
++	}, nil
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/compact_test.go
+@@ -0,0 +1,40 @@
++package editor_test
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawnkit-core/source"
++	"github.com/pawnkit/pawnlint/pkg/editor"
++	"github.com/pawnkit/pawnlint/pkg/project"
++)
++
++func TestCompactIncludeDiagnosticsMatchCachedProject(t *testing.T) {
++	root := t.TempDir()
++	path := filepath.Join(root, "main.pwn")
++	inc := filepath.Join(root, "api.inc")
++	header := []byte("stock Add(a,b) { return a+b; }\n")
++	if err := os.WriteFile(inc, header, 0600); err != nil {
++		t.Fatal(err)
++	}
++	text := []byte("#include \"api.inc\"\n#define DOUBLE(%0) %0 + %0\nmain() { return Add(1); }\n")
++	full := analysis.Analyze(text, analysis.Options{
++		URI: source.FileURI(path), Includes: preprocess.MapResolver{"api.inc": header}, RetainExpanded: true,
++	})
++	want, err := editor.DiagnoseContextWithCache(context.Background(), path, text, root, project.NewParseCache(), full)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got, err := editor.DiagnoseContextWithCache(context.Background(), path, text, root, nil, full.WithoutExpandedSyntax())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(want) == 0 || !reflect.DeepEqual(got, want) {
++		t.Fatalf("compact lint = %+v, cached = %+v", got, want)
++	}
++}
+--- a/vendor/github.com/pawnkit/pawnlint/pkg/editor/editor.go
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/editor.go
+@@ -134,7 +134,10 @@ func diagnoseContextWithTimings(
+ 	}
+ 	var sharedSources []project.Source
+ 	if shared != nil && shared.Preprocess != nil {
+-		prepared := make([]project.PreparedSource, 0, len(shared.Preprocess.Files))
++		var prepared []project.PreparedSource
++		if cache != nil {
++			prepared = make([]project.PreparedSource, 0, len(shared.Preprocess.Files))
++		}
+ 		for i, file := range shared.Preprocess.Files {
+ 			uri := coresource.URI(file.URI)
+ 			filename, err := uri.Filename()
+@@ -146,13 +149,16 @@ func diagnoseContextWithTimings(
+ 				continue
+ 			}
+ 			path := filepath.Clean(canonical)
++			sharedSources = append(sharedSources, project.Source{Path: path, Content: file.Content})
++			if cache == nil {
++				continue
++			}
+ 			var compactSyntax *parser.CompactFile
+ 			if i == 0 && shared.Parse != nil && bytes.Equal(shared.Parse.Source, file.Content) {
+ 				compactSyntax = shared.Parse
+ 			}
+ 			discardTrivia := compactSyntax == nil && !features.Has(project.FeatureTrivia) &&
+ 				!bytes.Contains(file.Content, []byte("pawnlint-"))
+-			sharedSources = append(sharedSources, project.Source{Path: path, Content: file.Content})
+ 			if compactSyntax != nil && rootParsed != nil {
+ 				continue
+ 			}
+@@ -175,6 +181,9 @@ func diagnoseContextWithTimings(
+ 			WorkingDir: workingDir, IncludePaths: includePaths, Defines: resolved.Source.Defines,
+ 			ParseCache: cache, Features: &features, RootTokens: rootTokens, RootParsed: rootParsed, ObserveTiming: observeProject,
+ 			IncludeSources: sharedSources,
++			// Keep the full root for rules and use compact syntax for dependencies
++			// when there is no long-lived parse cache to populate.
++			ReleaseIncludes: cache == nil && rootParsed != nil,
+ 		},
+ 	)
+ 	if err != nil {

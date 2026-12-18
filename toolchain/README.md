@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.13`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.14`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -107,11 +107,27 @@ and formatter as well as the LSP. The dependency patch includes
 the companion library changes and regressions for upstream review; preparation
 and CI do not require local PawnKit checkouts.
 
+Version `.14` shares a single analysis of the open project entry between the
+workspace, document and linter. The editor keeps compact syntax, macro locations
+and symbol tables. It rebuilds the expansion on the next change so a partial
+snapshot cannot become an input to expansion reuse. Background indexing of
+other programs keeps their source symbols and references. Manifest-free
+workspaces still resolve diagnostics across files. The server reuses line
+indexes for diagnostics, document colors and navigation.
+
+Each lint pass uses the current source and includes without caching a full
+project model per edit. A second after analysis and indexing finish, the
+executable drops temporary lexer caches and returns unused heap pages to the OS
+for large workloads. Completion and signature results remain available. The
+executable defaults to a Go GC percentage of 50 and respects an explicit
+`GOGC` setting.
+
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
-checksum in `pawnlsp-build.json`. It permits external SDK include paths in
-pawn-project and applies the parser/formatter compatibility fixes above. Preparation runs parser, analyzer and lint tests, applies the patch
-in a disposable vendor tree, and runs the resolver and LSP tests. Build
-receipts and dependency notices record the patch hash.
+checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,
+parser and formatter compatibility, and memory use in pawn-analysis and
+pawnlint. Preparation runs the upstream checks, applies the patch to a
+disposable vendor tree and runs the patched package and language server tests.
+Build receipts and dependency notices record the patch hash.
 
 Shared SDK directories may be absolute or relative to the project, including
 `../shared SDK`. Configure `include_path` or `pawnkit.includePaths` for analysis

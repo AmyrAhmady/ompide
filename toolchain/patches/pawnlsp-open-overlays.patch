@@ -1,3 +1,54 @@
+diff --git a/cmd/pawnlsp/main.go b/cmd/pawnlsp/main.go
+index 98c75b0..4ae4093 100644
+--- a/cmd/pawnlsp/main.go
++++ b/cmd/pawnlsp/main.go
+@@ -5,6 +5,8 @@ import (
+ 	"io"
+ 	"log"
+ 	"os"
++	"runtime/debug"
++	"runtime/metrics"
+ 
+ 	analysis "github.com/pawnkit/pawn-analysis"
+ 	"github.com/pawnkit/pawnlsp/lsp"
+@@ -13,6 +15,11 @@ import (
+ var version = "dev"
+ 
+ func main() {
++	// Analysis is bursty. Leave less heap headroom between collections,
++	// while respecting an explicit runtime setting.
++	if _, ok := os.LookupEnv("GOGC"); !ok {
++		debug.SetGCPercent(50)
++	}
+ 	if err := run(os.Args[1:], os.Stdin, os.Stdout); err != nil {
+ 		_, _ = fmt.Fprintln(os.Stderr, "pawnlsp:", err)
+ 		os.Exit(1)
+@@ -24,7 +31,7 @@ func run(args []string, input io.Reader, output io.Writer) error {
+ 		_, err := fmt.Fprintln(output, version)
+ 		return err
+ 	}
+-	options := lsp.RunOptions{}
++	options := lsp.RunOptions{OnIdle: releaseIdleMemory}
+ 	if os.Getenv("PAWNKIT_ANALYSIS_TRACE") != "" {
+ 		logger := log.New(os.Stderr, "pawnlsp: analysis: ", 0)
+ 		options.AnalysisTrace = func(uri string, version int, event analysis.TraceEvent) {
+@@ -33,3 +40,16 @@ func run(args []string, input io.Reader, output io.Writer) error {
+ 	}
+ 	return lsp.RunWithOptions(input, output, options)
+ }
++
++// Go can keep a large, short-lived analysis heap resident for minutes in
++// an idle process. Avoid a forced collection for ordinary small workloads.
++func releaseIdleMemory() {
++	samples := []metrics.Sample{
++		{Name: "/memory/classes/heap/objects:bytes"},
++		{Name: "/memory/classes/heap/free:bytes"},
++	}
++	metrics.Read(samples)
++	if samples[0].Value.Uint64()+samples[1].Value.Uint64() >= 64<<20 {
++		debug.FreeOSMemory()
++	}
++}
 diff --git a/go.mod b/go.mod
 index aec6433..0005d52 100644
 --- a/go.mod
@@ -56,8 +107,51 @@ index f9fbf7a..301bba6 100644
  github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
  github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
  github.com/stretchr/testify v1.7.0 h1:nwc3DEeHmmLAfoZucVR881uASk0Mfjw8xYJ99tb5CcY=
+diff --git a/lsp/color.go b/lsp/color.go
+index 8eda3a8..9bde02e 100644
+--- a/lsp/color.go
++++ b/lsp/color.go
+@@ -34,14 +34,15 @@ func (s *server) documentColors(id, raw json.RawMessage) error {
+ 	if doc == nil {
+ 		return s.respond(id, []any{})
+ 	}
++	text, index := doc.text(), doc.lineIndex()
+ 	items := make([]map[string]any, 0)
+-	for _, match := range pawnColorPattern.FindAllSubmatchIndex(doc.text(), -1) {
+-		items = appendColor(items, doc.text(), match[0], match[1], match[2], match[3])
++	for _, match := range pawnColorPattern.FindAllSubmatchIndex(text, -1) {
++		items = appendColor(items, index, text, match[0], match[1], match[2], match[3])
+ 	}
+-	for _, span := range pawnStringRanges(doc.text()) {
+-		for _, match := range embeddedPawnColorPattern.FindAllSubmatchIndex(doc.text()[span[0]:span[1]], -1) {
++	for _, span := range pawnStringRanges(text) {
++		for _, match := range embeddedPawnColorPattern.FindAllSubmatchIndex(text[span[0]:span[1]], -1) {
+ 			items = appendColor(
+-				items, doc.text(),
++				items, index, text,
+ 				span[0]+match[0], span[0]+match[1],
+ 				span[0]+match[2], span[0]+match[3],
+ 			)
+@@ -50,7 +51,7 @@ func (s *server) documentColors(id, raw json.RawMessage) error {
+ 	return s.respond(id, items)
+ }
+ 
+-func appendColor(items []map[string]any, source []byte, start, end, valueStart, valueEnd int) []map[string]any {
++func appendColor(items []map[string]any, index *coresource.LineIndex, source []byte, start, end, valueStart, valueEnd int) []map[string]any {
+ 	value, err := strconv.ParseUint(string(source[valueStart:valueEnd]), 16, 32)
+ 	if err != nil {
+ 		return items
+@@ -61,7 +62,7 @@ func appendColor(items []map[string]any, source []byte, start, end, valueStart,
+ 		value >>= 8
+ 	}
+ 	return append(items, map[string]any{
+-		"range": offsetRange(source, start, end),
++		"range": offsetRangeWithIndex(index, start, end),
+ 		"color": lspColor{
+ 			Red: float64((value>>16)&0xff) / 255, Green: float64((value>>8)&0xff) / 255,
+ 			Blue: float64(value&0xff) / 255, Alpha: float64(alpha) / 255,
 diff --git a/lsp/completion.go b/lsp/completion.go
-index 0fc50df..7bf8f7f 100644
+index 0fc50df..b385053 100644
 --- a/lsp/completion.go
 +++ b/lsp/completion.go
 @@ -2,6 +2,7 @@ package lsp
@@ -101,7 +195,40 @@ index 0fc50df..7bf8f7f 100644
  	items = s.workspaceCompletionItems(items, prefix)
  	items = apiCompletionItems(items, doc, prefix)
  	return s.respond(id, completionResponse(items))
-@@ -181,9 +189,18 @@ func completionItems(doc *document, prefix string, offset int) []map[string]any
+@@ -102,6 +110,7 @@ func includeCompletionItems(doc *document, context includeCompletionContext) []m
+ 	}
+ 	candidates := provider.Complete(doc.URI, context.Prefix, context.Angle, 200)
+ 	items := make([]map[string]any, 0, len(candidates))
++	replacement := offsetRangeWithIndex(doc.lineIndex(), context.Start, context.End)
+ 	for _, candidate := range candidates {
+ 		kind, detail := 17, "include file"
+ 		if candidate.Directory {
+@@ -109,7 +118,7 @@ func includeCompletionItems(doc *document, context includeCompletionContext) []m
+ 		}
+ 		items = append(items, map[string]any{
+ 			"label": candidate.Path, "kind": kind, "detail": detail,
+-			"textEdit": textEdit{Range: offsetRange(doc.text(), context.Start, context.End), NewText: candidate.Path},
++			"textEdit": textEdit{Range: replacement, NewText: candidate.Path},
+ 		})
+ 	}
+ 	return items
+@@ -156,13 +165,14 @@ func directiveCompletionItems(text []byte, context directiveCompletionContext) [
+ 		{"pragma", "Set a compiler option"},
+ 	}
+ 	items := make([]map[string]any, 0, len(directives))
++	replacement := offsetRange(text, context.Start, context.End)
+ 	for _, directive := range directives {
+ 		if !strings.HasPrefix(directive.name, strings.ToLower(context.Prefix)) {
+ 			continue
+ 		}
+ 		items = append(items, map[string]any{
+ 			"label": "#" + directive.name, "kind": 14, "detail": directive.detail,
+-			"textEdit": textEdit{Range: offsetRange(text, context.Start, context.End), NewText: directive.name},
++			"textEdit": textEdit{Range: replacement, NewText: directive.name},
+ 		})
+ 	}
+ 	return items
+@@ -181,9 +191,18 @@ func completionItems(doc *document, prefix string, offset int) []map[string]any
  	}
  
  	if doc != nil && doc.Analysis != nil {
@@ -121,7 +248,7 @@ index 0fc50df..7bf8f7f 100644
  					continue
  				}
  				candidate := map[string]any{
-@@ -273,14 +290,14 @@ func (s *server) resolveCompletion(id, raw json.RawMessage) error {
+@@ -273,14 +292,14 @@ func (s *server) resolveCompletion(id, raw json.RawMessage) error {
  func (s *server) completionDetail(data completionData) string {
  	switch data.Kind {
  	case "local":
@@ -138,7 +265,7 @@ index 0fc50df..7bf8f7f 100644
  			if occurrence.declaration && occurrence.uri.String() == data.URI && int(occurrence.span.Start) == data.Start {
  				return declarationText(occurrence.text, occurrence.span)
  			}
-@@ -292,7 +309,7 @@ func (s *server) completionDetail(data completionData) string {
+@@ -292,7 +311,7 @@ func (s *server) completionDetail(data completionData) string {
  func (s *server) completionDocumentation(data completionData) string {
  	switch data.Kind {
  	case "local":
@@ -147,7 +274,7 @@ index 0fc50df..7bf8f7f 100644
  		if doc == nil || doc.Analysis == nil {
  			return ""
  		}
-@@ -300,21 +317,21 @@ func (s *server) completionDocumentation(data completionData) string {
+@@ -300,21 +319,21 @@ func (s *server) completionDocumentation(data completionData) string {
  			return localDocumentation(doc.Analysis, item)
  		}
  	case "macro":
@@ -172,7 +299,7 @@ index 0fc50df..7bf8f7f 100644
  			if occurrence.declaration && occurrence.uri.String() == data.URI && int(occurrence.span.Start) == data.Start {
  				return declarationDocumentation(occurrence.text, occurrence.span)
  			}
-@@ -342,16 +359,15 @@ func symbolSourceURI(result *analysis.Result, item symbol.Symbol) string {
+@@ -342,16 +361,15 @@ func symbolSourceURI(result *analysis.Result, item symbol.Symbol) string {
  	return uri.String()
  }
  
@@ -193,18 +320,20 @@ index 0fc50df..7bf8f7f 100644
  
  func containingFunctionName(root parser.SyntaxNode, offset int) string {
 diff --git a/lsp/diagnostics.go b/lsp/diagnostics.go
-index f68bc04..28b4139 100644
+index f68bc04..b8f0808 100644
 --- a/lsp/diagnostics.go
 +++ b/lsp/diagnostics.go
-@@ -2,6 +2,7 @@ package lsp
+@@ -1,7 +1,9 @@
+ package lsp
  
  import (
++	"bytes"
  	"context"
 +	"crypto/sha256"
  	"encoding/json"
  	"fmt"
  	"path/filepath"
-@@ -29,41 +30,93 @@ func (s *server) documentDiagnostics(ctx context.Context, id, raw json.RawMessag
+@@ -29,41 +31,93 @@ func (s *server) documentDiagnostics(ctx context.Context, id, raw json.RawMessag
  	}
  	progress := s.delayedProgress(params.WorkDoneToken, id, "Analysing Pawn document")
  	defer progress.finish()
@@ -324,7 +453,7 @@ index f68bc04..28b4139 100644
  	}
  	if err := json.Unmarshal(raw, &params); err != nil && len(raw) != 0 {
  		return err
-@@ -78,6 +131,17 @@ func (s *server) workspaceDiagnostics(ctx context.Context, id, raw json.RawMessa
+@@ -78,6 +132,17 @@ func (s *server) workspaceDiagnostics(ctx context.Context, id, raw json.RawMessa
  	}
  	s.mu.Unlock()
  
@@ -342,7 +471,7 @@ index f68bc04..28b4139 100644
  	items := make([]map[string]any, 0)
  	for _, index := range indexes {
  		var err error
-@@ -93,16 +157,12 @@ func (s *server) workspaceDiagnostics(ctx context.Context, id, raw json.RawMessa
+@@ -93,16 +158,12 @@ func (s *server) workspaceDiagnostics(ctx context.Context, id, raw json.RawMessa
  				if !workspaceDiagnosticURI(index.root, uri) {
  					continue
  				}
@@ -361,6 +490,86 @@ index f68bc04..28b4139 100644
  		}
  	}
  	sort.Slice(items, func(i, j int) bool {
+@@ -261,7 +322,7 @@ func (set lineIndexSet) forURI(uri coresource.URI, text []byte) *coresource.Line
+ 	if index, ok := set[uri]; ok {
+ 		return index
+ 	}
+-	index := coresource.NewLineIndex(string(text))
++	index := coresource.NewLineIndexBytes(text)
+ 	set[uri] = index
+ 	return index
+ }
+@@ -320,23 +381,30 @@ func (s *server) workspaceGraphContext(ctx context.Context, doc *document) (*ana
+ 	}
+ }
+ 
+-func (s *server) workspaceGraphIfReady(doc *document) (*analysis.Result, error) {
+-	if doc == nil || doc.Root == "" {
++// The entry and workspace use the same immutable buffers. Wait only for
++// entry diagnostics, never the scan of other programs. A superseding index
++// may have a different entry after a project configuration change.
++func (s *server) entryAnalysis(ctx context.Context, doc *document) (*analysis.Result, error) {
++	if doc.Entry == "" || workspacePathKey(doc.Path) != workspacePathKey(doc.Entry) {
+ 		return nil, nil
+ 	}
+ 	s.mu.Lock()
+ 	index := s.workspaces[doc.Root]
+ 	s.mu.Unlock()
+-	if index == nil {
++	if index == nil || workspacePathKey(index.entry) != workspacePathKey(doc.Entry) {
+ 		return nil, nil
+ 	}
+-	select {
+-	case <-workspaceDiagnosticsReady(index):
+-		return index.graph, index.diagnosticErr
+-	default:
+-		// Keep document analysis responsive while the workspace graph catches up.
++	current, err := s.readyWorkspaceIndex(ctx, index)
++	if err != nil {
++		return nil, err
++	}
++	if current == nil || workspacePathKey(current.entry) != workspacePathKey(doc.Entry) {
++		return nil, nil
++	}
++	if current.graph != nil && !bytes.Equal(analysisSource(current.graph), doc.text()) {
+ 		return nil, nil
+ 	}
++	return current.graph, current.diagnosticErr
+ }
+ 
+ func workspaceDiagnosticsReady(index *workspaceIndex) <-chan struct{} {
+@@ -419,7 +487,7 @@ func analysisDiagnosticItemsWithIndex(result *analysis.Result, text []byte, inde
+ 		return nil
+ 	}
+ 	if index == nil {
+-		index = coresource.NewLineIndex(string(text))
++		index = coresource.NewLineIndexBytes(text)
+ 	}
+ 	indexes := make(lineIndexSet, 1)
+ 	if result.Registry != nil {
+@@ -521,18 +589,10 @@ func newMacroInvocationIndex(result *analysis.Result) macroInvocationIndex {
+ 	if result == nil || result.Preprocess == nil {
+ 		return macroInvocationIndex{}
+ 	}
+-	unique := make(map[macroInvocationSpan]struct{})
+-	for _, item := range result.Preprocess.ExpandedTokens {
+-		for origin := item.Origin; origin != nil; origin = origin.Parent {
+-			span := origin.Span
+-			if origin.Macro != "" && span.File == 0 {
+-				unique[macroInvocationSpan{start: span.Start.Offset, end: span.End.Offset}] = struct{}{}
+-			}
+-		}
+-	}
+-	spans := make([]macroInvocationSpan, 0, len(unique))
+-	for span := range unique {
+-		spans = append(spans, span)
++	origins := result.RootMacroSpans()
++	spans := make([]macroInvocationSpan, len(origins))
++	for i, span := range origins {
++		spans[i] = macroInvocationSpan{start: span.Start, end: span.End}
+ 	}
+ 	sort.Slice(spans, func(i, j int) bool {
+ 		if spans[i].start != spans[j].start {
 diff --git a/lsp/diagnostics_stability_test.go b/lsp/diagnostics_stability_test.go
 new file mode 100644
 index 0000000..291d4c0
@@ -467,6 +676,49 @@ index 0000000..291d4c0
 +		t.Fatalf("cancellation = %v", err)
 +	}
 +}
+diff --git a/lsp/editor.go b/lsp/editor.go
+index 8f9f05b..cc2addd 100644
+--- a/lsp/editor.go
++++ b/lsp/editor.go
+@@ -30,6 +30,7 @@ func (s *server) documentHighlights(id, raw json.RawMessage) error {
+ 			global = scope.Kind == symbol.ScopeFile
+ 		}
+ 	}
++	index := doc.lineIndex()
+ 	highlights := make([]map[string]any, 0)
+ 	if global {
+ 		for _, occurrence := range s.workspaceOccurrences(name) {
+@@ -41,18 +42,18 @@ func (s *server) documentHighlights(id, raw json.RawMessage) error {
+ 				kind = 1
+ 			}
+ 			highlights = append(highlights, map[string]any{
+-				"range": offsetRange(occurrence.text, int(occurrence.span.Start), int(occurrence.span.End)), "kind": kind,
++				"range": offsetRangeWithIndex(index, int(occurrence.span.Start), int(occurrence.span.End)), "kind": kind,
+ 			})
+ 		}
+ 		return s.respond(id, highlights)
+ 	}
+ 	highlights = append(highlights, map[string]any{
+-		"range": offsetRange(doc.text(), int(item.Span.Start), int(item.Span.End)), "kind": 1,
++		"range": offsetRangeWithIndex(index, int(item.Span.Start), int(item.Span.End)), "kind": 1,
+ 	})
+ 	for _, reference := range table.References {
+ 		if reference.Resolved == item.ID && reference.Span.File == doc.Analysis.File {
+ 			highlights = append(highlights, map[string]any{
+-				"range": offsetRange(doc.text(), int(reference.Span.Start), int(reference.Span.End)), "kind": 2,
++				"range": offsetRangeWithIndex(index, int(reference.Span.Start), int(reference.Span.End)), "kind": 2,
+ 			})
+ 		}
+ 	}
+@@ -133,7 +134,7 @@ func (s *server) selectionRanges(id, raw json.RawMessage) error {
+ 		var parent any
+ 		for _, node := range slices.Backward(path) {
+ 			rng := node.Range()
+-			item := map[string]any{"range": offsetRange(doc.text(), rng.Start, rng.End)}
++			item := map[string]any{"range": offsetRangeWithIndex(index, rng.Start, rng.End)}
+ 			if parent != nil {
+ 				item["parent"] = parent
+ 			}
 diff --git a/lsp/format_macros_test.go b/lsp/format_macros_test.go
 new file mode 100644
 index 0000000..1d672f1
@@ -519,8 +771,84 @@ index 0000000..1d672f1
 +		t.Fatalf("formatter rejected macro source: %s", output.String())
 +	}
 +}
+diff --git a/lsp/idle.go b/lsp/idle.go
+new file mode 100644
+index 0000000..a16a73b
+--- /dev/null
++++ b/lsp/idle.go
+@@ -0,0 +1,70 @@
++package lsp
++
++import (
++	"time"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++)
++
++func (s *server) currentTokenCache() *preprocess.TokenCache {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.tokenCache
++}
++
++// Count both workspace indexing and document publication, including
++// superseded workers until they actually exit.
++func (s *server) runAnalysis(work func()) {
++	s.mu.Lock()
++	s.analyses++
++	if s.idleTimer != nil {
++		s.idleTimer.Stop()
++		s.idleTimer = nil
++	}
++	s.mu.Unlock()
++
++	s.workers.Go(func() {
++		defer func() {
++			s.mu.Lock()
++			s.analyses--
++			s.scheduleIdleLocked()
++			s.mu.Unlock()
++		}()
++		work()
++	})
++}
++
++func (s *server) scheduleIdleLocked() {
++	if s.onIdle == nil || s.analyses != 0 {
++		return
++	}
++	if s.idleTimer != nil {
++		s.idleTimer.Stop()
++	}
++	var timer *time.Timer
++	timer = time.AfterFunc(time.Second, func() {
++		s.mu.Lock()
++		if s.idleTimer != timer {
++			s.mu.Unlock()
++			return
++		}
++		s.idleTimer = nil
++		// Include lexer arrays are useful across concurrent analyses and quick
++		// edits. Completed entry snapshots use compact syntax independently.
++		s.tokenCache = preprocess.NewTokenCache()
++		idle := s.onIdle
++		s.mu.Unlock()
++		idle()
++	})
++	s.idleTimer = timer
++}
++
++func (s *server) stopIdle() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.onIdle = nil
++	if s.idleTimer != nil {
++		s.idleTimer.Stop()
++		s.idleTimer = nil
++	}
++}
 diff --git a/lsp/inlay.go b/lsp/inlay.go
-index 25ed94d..ea1b4d8 100644
+index 25ed94d..22d959d 100644
 --- a/lsp/inlay.go
 +++ b/lsp/inlay.go
 @@ -1,6 +1,7 @@
@@ -556,7 +884,7 @@ index 25ed94d..ea1b4d8 100644
 -	index := doc.lineIndex()
 +	doc := cache.doc
 +	current := live.text()
-+	index := coresource.NewLineIndex(string(current))
++	index := live.lineIndex()
 +	prefix, oldEnd, delta := unchangedSourceWindow(doc.Text, current)
  	start, err := index.Offset(coresource.Position{Line: params.Range.Start.Line, Character: params.Range.Start.Character}, coresource.UTF16)
  	if err != nil {
@@ -626,10 +954,10 @@ index 25ed94d..ea1b4d8 100644
 +}
 diff --git a/lsp/interactive_cache.go b/lsp/interactive_cache.go
 new file mode 100644
-index 0000000..2fa6084
+index 0000000..8d208db
 --- /dev/null
 +++ b/lsp/interactive_cache.go
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,213 @@
 +package lsp
 +
 +import (
@@ -667,11 +995,20 @@ index 0000000..2fa6084
 +	text := doc.text()
 +	cached := &document{
 +		URI: doc.URI, Path: doc.Path, Root: doc.Root, Entry: doc.Entry, Text: text,
-+		Index: coresource.NewLineIndex(string(text)), Version: doc.Version,
++		Index: doc.lineIndex(), Version: doc.Version,
 +		Analysis: doc.Analysis, Includes: doc.Includes, Candidates: doc.Candidates, Names: doc.Names,
 +	}
 +	cache := &interactiveCache{doc: cached, signatures: make(map[string]signatureInformation)}
-+	for _, table := range navigationTables(doc.Analysis) {
++	tables := navigationTables(doc.Analysis)
++	count := 0
++	for _, table := range tables {
++		count += len(table.Symbols)
++	}
++	if doc.Analysis != nil && doc.Analysis.Preprocess != nil {
++		count += len(doc.Analysis.Preprocess.Macros)
++	}
++	cache.candidates = make([]cachedCandidate, 0, count)
++	for _, table := range tables {
 +		for _, item := range table.Symbols {
 +			if err := ctx.Err(); err != nil {
 +				return nil, err
@@ -821,7 +1158,7 @@ index 0000000..2fa6084
 +			maps.Copy(results, index.files)
 +			graph = index.graph
 +		default:
-+			graph = index.previous
++			graph = reusableWorkspaceGraph(index)
 +		}
 +		if graph != nil && graph.Registry != nil {
 +			if uri, ok := graph.Registry.URI(graph.File); ok {
@@ -1079,9 +1416,135 @@ index 0000000..3ac3a34
 +		})
 +	}
 +}
+diff --git a/lsp/memory_test.go b/lsp/memory_test.go
+new file mode 100644
+index 0000000..c4f2621
+--- /dev/null
++++ b/lsp/memory_test.go
+@@ -0,0 +1,120 @@
++package lsp
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawn-analysis/query"
++	coresource "github.com/pawnkit/pawnkit-core/source"
++)
++
++func TestEntryPublicationSharesWorkspaceAnalysis(t *testing.T) {
++	root := t.TempDir()
++	path := filepath.Join(root, "main.pwn")
++	uri := coresource.FileURI(path)
++	text := []byte("#define X 3\nmain() {return X;}\n")
++	doc := &document{Root: root, Path: path, Entry: path, URI: uri.String(), Version: 4, Text: text, analysisReady: make(chan struct{}), ready: make(chan struct{})}
++	var passes atomic.Int32
++	s := &server{out: io.Discard, documents: map[string]*document{doc.URI: doc}, snapshot: query.New(query.Document{URI: uri, Text: text, Version: 4}),
++		tokenCache: preprocess.NewTokenCache(),
++		analysisTrace: func(got string, version int, event analysis.TraceEvent) {
++			if got != doc.URI || version != 4 {
++				t.Errorf("trace: %q@%d", got, version)
++			}
++			if event.Stage == analysis.StagePreprocess {
++				passes.Add(1)
++			}
++		},
++	}
++	s.startWorkspaceIndex(doc)
++	s.schedulePublish(doc, s.snapshot)
++	s.workers.Wait()
++	index := s.workspaces[root]
++	if doc.Analysis == nil || doc.Analysis != index.graph || passes.Load() != 1 {
++		t.Fatalf("entry %p, document %p, preprocess passes %d", index.graph, doc.Analysis, passes.Load())
++	}
++	if len(doc.Analysis.Preprocess.ExpandedTokens) != 0 || s.interactive[doc.URI] == nil {
++		t.Fatal("expected a compact analysis and live completion cache")
++	}
++	cache := s.tokenCache
++	closeParams, _ := json.Marshal(map[string]any{"textDocument": map[string]string{"uri": doc.URI}})
++	if err := s.didClose(closeParams); err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := s.snapshot.Document(uri); ok || s.tokenCache == cache || len(s.interactive) != 0 || len(s.workspaces) != 0 {
++		t.Fatal("last close retained the previous workspace")
++	}
++	if _, ok := s.snapshot.UpdateOwned(query.Document{URI: uri, Text: text, Version: 1}); !ok {
++		t.Fatal("version 1 rejected on reopen")
++	}
++}
++
++func TestEntryWaitCancelsAndSkipsOtherPrograms(t *testing.T) {
++	root := t.TempDir()
++	entry := filepath.Join(root, "main.pwn")
++	doc := &document{Root: root, Path: entry, Entry: entry, Text: []byte("main() {}\n")}
++	index := &workspaceIndex{root: root, entry: entry, diagnosticsReady: make(chan struct{}), ready: make(chan struct{})}
++	s := &server{workspaces: map[string]*workspaceIndex{root: index}}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := s.entryAnalysis(ctx, doc); !errors.Is(err, context.Canceled) {
++		t.Fatalf("canceled wait: %v", err)
++	}
++	index.graph = analysis.Analyze(doc.Text, analysis.Options{})
++	close(index.diagnosticsReady)
++	ctx, stop := context.WithTimeout(context.Background(), time.Second)
++	defer stop()
++	if graph, err := s.entryAnalysis(ctx, doc); err != nil || graph != index.graph {
++		t.Fatalf("waited for unrelated files: %v", err)
++	}
++	doc.Text = []byte("main() {return 1;}\n")
++	if graph, err := s.entryAnalysis(ctx, doc); err != nil || graph != nil {
++		t.Fatal("used stale workspace text")
++	}
++}
++
++func TestIdleFollowsLastAnalysis(t *testing.T) {
++	idle := make(chan struct{}, 2)
++	s := &server{onIdle: func() { idle <- struct{}{} }}
++	defer s.stopIdle()
++	block := make(chan struct{})
++	s.runAnalysis(func() { <-block })
++	s.runAnalysis(func() {})
++	close(block)
++	s.workers.Wait()
++	s.mu.Lock()
++	timer := s.idleTimer
++	s.mu.Unlock()
++	if timer == nil {
++		t.Fatal("no idle timer")
++	}
++	s.runAnalysis(func() {})
++	s.workers.Wait()
++	waitForSignal(t, idle, "idle after last analysis")
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.analyses != 0 || s.idleTimer != nil {
++		t.Fatal("idle timer still pending")
++	}
++}
++
++func TestBufferedPositionsAvoidSourceCopies(t *testing.T) {
++	index := coresource.NewBufferedLineIndex(coresource.NewTextBuffer([]byte("a😀\r\nb")))
++	allocs := testing.AllocsPerRun(30, func() {
++		got := offsetRangeWithIndex(index, 2, 100)
++		if got.Start != (position{Line: 0, Character: 1}) || got.End != (position{Line: 1, Character: 1}) {
++			t.Fatalf("range = %+v", got)
++		}
++	})
++	if allocs != 0 {
++		t.Fatalf("%.1f allocations per range", allocs)
++	}
++}
 diff --git a/lsp/open_overlays.go b/lsp/open_overlays.go
 new file mode 100644
-index 0000000..4a9911c
+index 0000000..96cc8a6
 --- /dev/null
 +++ b/lsp/open_overlays.go
 @@ -0,0 +1,69 @@
@@ -1098,7 +1561,7 @@ index 0000000..4a9911c
 +	s.mu.Lock()
 +	for _, current := range s.documents {
 +		if current.Root == doc.Root {
-+			open[workspacePathKey(current.Path)] = append([]byte(nil), current.text()...)
++			open[workspacePathKey(current.Path)] = current.text()
 +		}
 +	}
 +	s.mu.Unlock()
@@ -1284,11 +1747,85 @@ index 0000000..1028156
 +		t.Fatalf("unsaved buffer changed disk: %q, %v", actual, err)
 +	}
 +}
+diff --git a/lsp/performance_test.go b/lsp/performance_test.go
+index f93d3f5..9c6e7da 100644
+--- a/lsp/performance_test.go
++++ b/lsp/performance_test.go
+@@ -16,7 +16,6 @@ import (
+ 	"github.com/pawnkit/pawn-analysis/preprocess"
+ 	"github.com/pawnkit/pawn-analysis/query"
+ 	coresource "github.com/pawnkit/pawnkit-core/source"
+-	lintproject "github.com/pawnkit/pawnlint/pkg/project"
+ 	lintrules "github.com/pawnkit/pawnlint/pkg/rules"
+ )
+ 
+@@ -412,7 +411,6 @@ func performanceLSPServer(tb testing.TB, lines int) (*server, *document, []byte)
+ 	server := &server{
+ 		documents:  map[string]*document{doc.URI: doc},
+ 		snapshot:   query.New(query.Document{URI: uri, Buffer: buffer, Version: 1}),
+-		parseCache: lintproject.NewParseCache(),
+ 		tokenCache: preprocess.NewTokenCache(),
+ 		rules:      lintrules.Default(),
+ 		workspaces: make(map[string]*workspaceIndex),
+diff --git a/lsp/rename.go b/lsp/rename.go
+index 2b45aa0..57a4f9f 100644
+--- a/lsp/rename.go
++++ b/lsp/rename.go
+@@ -56,6 +56,7 @@ func (s *server) rename(id, raw json.RawMessage) error {
+ 		return fmt.Errorf("%q is an API symbol", params.NewName)
+ 	}
+ 	changes := make(map[string][]textEdit)
++	indexes := lineIndexSet{coresource.URI(doc.URI): doc.lineIndex()}
+ 	if global {
+ 		if workspaceDeclarationCount(s.workspaceOccurrences(params.NewName)) > 0 {
+ 			return fmt.Errorf("%q is already declared in this workspace", params.NewName)
+@@ -63,7 +64,7 @@ func (s *server) rename(id, raw json.RawMessage) error {
+ 		for _, occurrence := range s.workspaceOccurrences(name) {
+ 			uri := occurrence.uri.String()
+ 			changes[uri] = append(changes[uri], textEdit{
+-				Range: offsetRange(occurrence.text, int(occurrence.span.Start), int(occurrence.span.End)), NewText: params.NewName,
++				Range: offsetRangeWithIndex(indexes.forURI(occurrence.uri, occurrence.text), int(occurrence.span.Start), int(occurrence.span.End)), NewText: params.NewName,
+ 			})
+ 		}
+ 	} else {
+@@ -73,7 +74,7 @@ func (s *server) rename(id, raw json.RawMessage) error {
+ 		}
+ 		uri, text := spanDocument(doc, item.Span)
+ 		changes[uri] = append(changes[uri], textEdit{
+-			Range: offsetRange(text, int(item.Span.Start), int(item.Span.End)), NewText: params.NewName,
++			Range: offsetRangeWithIndex(indexes.forURI(coresource.URI(uri), text), int(item.Span.Start), int(item.Span.End)), NewText: params.NewName,
+ 		})
+ 		for _, reference := range table.References {
+ 			if reference.Resolved != item.ID {
+@@ -81,7 +82,7 @@ func (s *server) rename(id, raw json.RawMessage) error {
+ 			}
+ 			uri, text := spanDocument(doc, reference.Span)
+ 			changes[uri] = append(changes[uri], textEdit{
+-				Range: offsetRange(text, int(reference.Span.Start), int(reference.Span.End)), NewText: params.NewName,
++				Range: offsetRangeWithIndex(indexes.forURI(coresource.URI(uri), text), int(reference.Span.Start), int(reference.Span.End)), NewText: params.NewName,
+ 			})
+ 		}
+ 	}
+diff --git a/lsp/semantic.go b/lsp/semantic.go
+index 0e2aae6..9b1aa00 100644
+--- a/lsp/semantic.go
++++ b/lsp/semantic.go
+@@ -78,8 +78,8 @@ func collectSemanticTokens(doc *document, graph *analysis.Result) []semanticToke
+ 		seen[key] = true
+ 		tokens = append(tokens, semanticToken{start: span.Start, end: span.End, tokenType: tokenType, modifiers: modifiers})
+ 	}
+-	if doc.Analysis.Preprocess != nil {
+-		for _, item := range doc.Analysis.Preprocess.OriginalTokens {
++	if doc.Analysis.Parse != nil {
++		for _, item := range doc.Analysis.Parse.Tokens {
+ 			if item.Kind == token.EOF {
+ 				continue
+ 			}
 diff --git a/lsp/server.go b/lsp/server.go
-index 91bf675..8901e0d 100644
+index 91bf675..596c252 100644
 --- a/lsp/server.go
 +++ b/lsp/server.go
-@@ -79,34 +79,38 @@ type publishQueue struct {
+@@ -79,34 +79,40 @@ type publishQueue struct {
  }
  
  type server struct {
@@ -1327,6 +1864,9 @@ index 91bf675..8901e0d 100644
 +	mu                   sync.Mutex
 +	writeMu              sync.Mutex
 +	workers              sync.WaitGroup
++	onIdle               func()
++	idleTimer            *time.Timer
++	analyses             int
 +	requestWorkers       sync.WaitGroup
 +	requestCancels       map[string]context.CancelFunc
 +	progressCancels      map[string]context.CancelFunc
@@ -1336,7 +1876,6 @@ index 91bf675..8901e0d 100644
 +	managedRoots         []string
 +	workspaces           map[string]*workspaceIndex
 +	projectRevision      int64
-+	parseCache           *lintproject.ParseCache
 +	tokenCache           *preprocess.TokenCache
 +	publishes            map[string]*publishQueue
 +	nextRequestID        atomic.Uint64
@@ -1351,7 +1890,32 @@ index 91bf675..8901e0d 100644
  )
  
  type apiNameResolver struct {
-@@ -362,6 +366,11 @@ func (s *server) handle(request message) (bool, error) {
+@@ -298,6 +304,8 @@ func Run(in io.Reader, out io.Writer) error {
+ 
+ // RunOptions configures optional server diagnostics.
+ type RunOptions struct {
++	// OnIdle runs after analysis and indexing have been quiet for a second.
++	OnIdle        func()
+ 	AnalysisTrace func(uri string, version int, event analysis.TraceEvent)
+ }
+ 
+@@ -310,12 +318,14 @@ func RunWithOptions(in io.Reader, out io.Writer, opts RunOptions) error {
+ 	s := &server{
+ 		in: bufio.NewReader(in), out: out, documents: make(map[string]*document),
+ 		names: apiNameResolver{index: apiIndex}, snapshot: query.New(), rules: lintrules.Default(),
+-		workspaces: make(map[string]*workspaceIndex), parseCache: lintproject.NewParseCache(),
++		workspaces:      make(map[string]*workspaceIndex),
+ 		tokenCache:      preprocess.NewTokenCache(),
+ 		analysisTrace:   opts.AnalysisTrace,
++		onIdle:          opts.OnIdle,
+ 		requestCancels:  make(map[string]context.CancelFunc),
+ 		progressCancels: make(map[string]context.CancelFunc),
+ 	}
++	defer s.stopIdle()
+ 	for {
+ 		body, err := readFrame(s.in)
+ 		if errors.Is(err, io.EOF) {
+@@ -362,6 +372,11 @@ func (s *server) handle(request message) (bool, error) {
  	case "initialize":
  		var params struct {
  			Capabilities struct {
@@ -1363,7 +1927,7 @@ index 91bf675..8901e0d 100644
  				Window struct {
  					WorkDoneProgress bool `json:"workDoneProgress"`
  				} `json:"window"`
-@@ -390,6 +399,7 @@ func (s *server) handle(request message) (bool, error) {
+@@ -390,6 +405,7 @@ func (s *server) handle(request message) (bool, error) {
  		}
  		s.managedRoots = cleaned
  		s.workDoneProgress = params.Capabilities.Window.WorkDoneProgress
@@ -1371,7 +1935,7 @@ index 91bf675..8901e0d 100644
  		s.projectRevision++
  		return false, s.respond(request.ID, map[string]any{
  			"capabilities": map[string]any{
-@@ -449,57 +459,114 @@ func (s *server) handle(request message) (bool, error) {
+@@ -449,57 +465,114 @@ func (s *server) handle(request message) (bool, error) {
  	case "pawnkit/didChangeManagedTools":
  		return false, s.didChangeManagedTools(request.Params)
  	case "workspace/symbol":
@@ -1505,7 +2069,7 @@ index 91bf675..8901e0d 100644
  	case "textDocument/formatting":
  		return false, s.formatting(request.ID, request.Params)
  	case "textDocument/rangeFormatting":
-@@ -663,6 +730,7 @@ func (s *server) didOpen(raw json.RawMessage) error {
+@@ -663,6 +736,7 @@ func (s *server) didOpen(raw json.RawMessage) error {
  	s.mu.Unlock()
  	s.refreshWorkspaceIndex(doc)
  	s.schedulePublish(doc, s.snapshot)
@@ -1513,7 +2077,7 @@ index 91bf675..8901e0d 100644
  	return nil
  }
  
-@@ -779,6 +847,7 @@ func (s *server) didChange(raw json.RawMessage) error {
+@@ -779,6 +853,7 @@ func (s *server) didChange(raw json.RawMessage) error {
  		s.restartWorkspaceIndex(next)
  	}
  	s.schedulePublishAfter(next, s.snapshot, documentPublishDebounce)
@@ -1521,16 +2085,28 @@ index 91bf675..8901e0d 100644
  	return nil
  }
  
-@@ -797,6 +866,8 @@ func (s *server) didClose(raw json.RawMessage) error {
+@@ -797,6 +872,10 @@ func (s *server) didClose(raw json.RawMessage) error {
  	}
  	s.mu.Lock()
  	delete(s.documents, params.TextDocument.URI)
 +	delete(s.interactive, params.TextDocument.URI)
 +	delete(s.completedDiagnostics, params.TextDocument.URI)
++	// Drop closed buffers, analyses and their version counters.
++	s.resetSnapshotLocked()
  	inUse := false
  	if doc != nil {
  		for _, current := range s.documents {
-@@ -818,6 +889,7 @@ func (s *server) didClose(raw json.RawMessage) error {
+@@ -812,17 +891,33 @@ func (s *server) didClose(raw json.RawMessage) error {
+ 		}
+ 		delete(s.workspaces, doc.Root)
+ 	}
++	if len(s.documents) == 0 {
++		s.tokenCache = preprocess.NewTokenCache()
++	}
++	s.scheduleIdleLocked()
+ 	s.mu.Unlock()
+ 	if doc == nil || !inUse {
+ 		s.requestDiagnosticRefresh()
  		return nil
  	}
  	s.restartWorkspaceIndex(doc)
@@ -1538,25 +2114,93 @@ index 91bf675..8901e0d 100644
  	return nil
  }
  
-@@ -832,6 +904,8 @@ func (s *server) reloadProjects() error {
++func (s *server) resetSnapshotLocked() {
++	docs := make([]query.Document, 0, len(s.documents))
++	for _, doc := range s.documents {
++		current := query.Document{URI: coresource.URI(doc.URI), Buffer: doc.Buffer, Version: int64(doc.Version)}
++		if current.Buffer == nil {
++			current.Text = doc.Text
++		}
++		docs = append(docs, current)
++	}
++	s.snapshot = query.New(docs...)
++}
++
+ func (s *server) reloadProjects() error {
+-	s.parseCache.InvalidateFiles()
+ 	s.mu.Lock()
+ 	documents := make([]*document, 0, len(s.documents))
+ 	for _, doc := range s.documents {
+@@ -832,6 +927,10 @@ func (s *server) reloadProjects() error {
  		}
  	}
  	s.projectRevision++
++	s.tokenCache = preprocess.NewTokenCache()
++	s.resetSnapshotLocked()
 +	s.interactive = nil
 +	s.completedDiagnostics = nil
  	for _, index := range s.workspaces {
  		if index.cancel != nil {
  			index.cancel()
-@@ -973,7 +1047,7 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
+@@ -857,8 +956,8 @@ func (s *server) reloadProjects() error {
+ 		if s.documents[doc.URI] == doc {
+ 			s.documents[doc.URI] = next
+ 			s.mu.Unlock()
+-			s.schedulePublish(next, s.snapshot)
+ 			s.startWorkspaceIndex(next)
++			s.schedulePublish(next, s.snapshot)
+ 		} else {
+ 			s.mu.Unlock()
+ 		}
+@@ -916,7 +1015,7 @@ func (s *server) schedulePublishAfter(doc *document, snapshot *query.Snapshot, d
+ 	s.publishes[doc.URI] = &publishQueue{active: request}
+ 	s.mu.Unlock()
+ 
+-	s.workers.Go(func() {
++	s.runAnalysis(func() {
+ 		defer cancel()
+ 		for current := request; current != nil; {
+ 			s.runPublish(current)
+@@ -959,26 +1058,24 @@ func (s *server) runPublish(request *publishRequest) {
  	}
+ }
+ 
+-func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Snapshot) error {
+-	var trace func(analysis.TraceEvent)
+-	if s.analysisTrace != nil {
+-		trace = func(event analysis.TraceEvent) {
+-			s.analysisTrace(doc.URI, doc.Version, event)
+-		}
+-	}
+-	var shared *analysis.Result
+-	var analysisErr error
+-	if workspacePathKey(doc.Path) == workspacePathKey(doc.Entry) {
+-		shared, analysisErr = s.workspaceGraphIfReady(doc)
++func (s *server) documentTrace(doc *document) func(analysis.TraceEvent) {
++	if s.analysisTrace == nil {
++		return nil
+ 	}
++	uri, version := doc.URI, doc.Version
++	return func(event analysis.TraceEvent) { s.analysisTrace(uri, version, event) }
++}
++
++func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Snapshot) error {
++	shared, analysisErr := s.entryAnalysis(ctx, doc)
  	if shared == nil && analysisErr == nil {
  		shared, analysisErr = snapshot.Analyze(ctx, coresource.URI(doc.URI), analysis.Options{
 -			URI: coresource.URI(doc.URI), Includes: doc.Includes, Names: doc.Names, RetainExpanded: true,
 +			URI: coresource.URI(doc.URI), Includes: s.openIncludes(doc), Names: doc.Names, RetainExpanded: true,
  			MaxOutputTokens:          analysisOutputTokenLimit,
  			Revision:                 fmt.Sprintf("%s:%T:%T:%d", doc.Path, doc.Includes, doc.Names, doc.Revision),
- 			TokenCache:               s.tokenCache,
-@@ -988,7 +1062,21 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
+-			TokenCache:               s.tokenCache,
++			TokenCache:               s.currentTokenCache(),
+ 			ReuseCompatibleExpansion: true,
+-			Trace:                    trace,
++			Trace:                    s.documentTrace(doc),
+ 		})
+ 	}
+ 	if analysisErr != nil {
+@@ -988,12 +1085,28 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
  		return ctx.Err()
  	}
  	doc.Analysis = shared
@@ -1578,18 +2222,113 @@ index 91bf675..8901e0d 100644
  	lintFn := s.lint
  	if lintFn == nil {
  		lintFn = lintDocument
-@@ -1111,8 +1199,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
+ 	}
+-	diagnostics, err := lintFn(ctx, doc, s.parseCache, shared)
++	// Reuse the current analysis, but keep the mutable lint model local to
++	// this request. A persistent model cache retains one tree per edit.
++	diagnostics, err := lintFn(ctx, doc, nil, shared)
+ 	if ctx.Err() != nil {
+ 		return ctx.Err()
+ 	}
+@@ -1111,8 +1224,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
  	doc := s.readyDocument(params.TextDocument.URI)
  	items := make([]map[string]any, 0)
  	if doc != nil && doc.Analysis != nil && doc.Analysis.Symbols != nil {
-+		index := coresource.NewLineIndex(string(doc.text()))
++		index := doc.lineIndex()
  		for _, item := range doc.Analysis.Symbols.Symbols {
 -			rng := offsetRange(doc.text(), int(item.Span.Start), int(item.Span.End))
 +			rng := offsetRangeWithIndex(index, int(item.Span.Start), int(item.Span.End))
  			items = append(items, map[string]any{
  				"name": item.Name, "kind": symbolKind(item.Kind),
  				"range": rng, "selectionRange": rng,
-@@ -2169,3 +2258,11 @@ func (s *server) write(value any) error {
+@@ -1179,7 +1293,7 @@ func (s *server) definition(id, raw json.RawMessage) error {
+ 				break
+ 			}
+ 			if _, span, found := localDeclarationSource(doc.Analysis, decl); found {
+-				return s.respond(id, analysisLocation(doc, span))
++				return s.respond(id, analysisLocation(doc, span, make(lineIndexSet)))
+ 			}
+ 		}
+ 	}
+@@ -1821,6 +1935,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+ 		}
+ 		_, api := apiEntry(doc.Names, name)
+ 		if hasDeclaration || api {
++			indexes := make(lineIndexSet)
+ 			locations := make([]map[string]any, 0, len(occurrences))
+ 			for _, occurrence := range occurrences {
+ 				if occurrence.declaration && !params.Context.IncludeDeclaration {
+@@ -1828,7 +1943,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+ 				}
+ 				locations = append(locations, map[string]any{
+ 					"uri":   occurrence.uri.String(),
+-					"range": offsetRange(occurrence.text, int(occurrence.span.Start), int(occurrence.span.End)),
++					"range": offsetRangeWithIndex(indexes.forURI(occurrence.uri, occurrence.text), int(occurrence.span.Start), int(occurrence.span.End)),
+ 				})
+ 			}
+ 			return s.respond(id, locations)
+@@ -1837,23 +1952,24 @@ func (s *server) references(id, raw json.RawMessage) error {
+ 	if !ok {
+ 		return s.respond(id, []any{})
+ 	}
++	indexes := lineIndexSet{coresource.URI(doc.URI): doc.lineIndex()}
+ 	locations := make([]map[string]any, 0)
+ 	if params.Context.IncludeDeclaration {
+-		locations = append(locations, analysisLocation(doc, item.Span))
++		locations = append(locations, analysisLocation(doc, item.Span, indexes))
+ 	}
+ 	for _, ref := range table.References {
+ 		if ref.Resolved == item.ID {
+-			locations = append(locations, analysisLocation(doc, ref.Span))
++			locations = append(locations, analysisLocation(doc, ref.Span, indexes))
+ 		}
+ 	}
+ 	return s.respond(id, locations)
+ }
+ 
+-func analysisLocation(doc *document, span coresource.Span) map[string]any {
++func analysisLocation(doc *document, span coresource.Span, indexes lineIndexSet) map[string]any {
+ 	uri, text := spanDocument(doc, span)
+ 	return map[string]any{
+ 		"uri":   uri,
+-		"range": offsetRange(text, int(span.Start), int(span.End)),
++		"range": offsetRangeWithIndex(indexes.forURI(coresource.URI(uri), text), int(span.Start), int(span.End)),
+ 	}
+ }
+ 
+@@ -2029,12 +2145,12 @@ func diagnosticRange(source []byte, finding diagnostic.Diagnostic) lspRange {
+ }
+ 
+ func offsetRange(source []byte, start, end int) lspRange {
+-	index := coresource.NewLineIndex(string(source))
++	index := coresource.NewLineIndexBytes(source)
+ 	return offsetRangeWithIndex(index, start, end)
+ }
+ 
+ func offsetPosition(text []byte, offset int) position {
+-	index := coresource.NewLineIndex(string(text))
++	index := coresource.NewLineIndexBytes(text)
+ 	return offsetPositionWithIndex(index, offset)
+ }
+ 
+@@ -2043,13 +2159,9 @@ func offsetRangeWithIndex(index *coresource.LineIndex, start, end int) lspRange
+ }
+ 
+ func offsetPositionWithIndex(index *coresource.LineIndex, offset int) position {
+-	content := index.Content()
+-	if offset < 0 {
+-		offset = 0
+-	}
+-	if offset > len(content) {
+-		offset = len(content)
+-	}
++	// Content() materializes the entire buffer as a string on every lookup.
++	end, _ := index.LineEnd(index.LineCount() - 1)
++	offset = min(max(offset, 0), int(end))
+ 	for offset > 0 && !index.ValidOffset(coresource.Offset(offset)) {
+ 		offset--
+ 	}
+@@ -2169,3 +2281,11 @@ func (s *server) write(value any) error {
  	_, err = s.out.Write(body)
  	return err
  }
@@ -1602,7 +2341,7 @@ index 91bf675..8901e0d 100644
 +	_ = s.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": "workspace/inlayHint/refresh"})
 +}
 diff --git a/lsp/server_test.go b/lsp/server_test.go
-index 696891c..0f02aca 100644
+index 696891c..1d10b4f 100644
 --- a/lsp/server_test.go
 +++ b/lsp/server_test.go
 @@ -219,7 +219,7 @@ func TestServerReturnsUnchangedDiagnostics(t *testing.T) {
@@ -1614,7 +2353,7 @@ index 696891c..0f02aca 100644
  	})
  	if err != nil {
  		t.Fatal(err)
-@@ -227,22 +227,11 @@ func TestServerReturnsUnchangedDiagnostics(t *testing.T) {
+@@ -227,32 +227,21 @@ func TestServerReturnsUnchangedDiagnostics(t *testing.T) {
  	if err := s.documentDiagnostics(context.Background(), json.RawMessage("3"), params); err != nil {
  		t.Fatal(err)
  	}
@@ -1635,10 +2374,31 @@ index 696891c..0f02aca 100644
 -	}
 -}
 -
- func TestWorkspaceGraphIfReadyDoesNotBlockDocumentAnalysis(t *testing.T) {
+-func TestWorkspaceGraphIfReadyDoesNotBlockDocumentAnalysis(t *testing.T) {
++func TestUnrelatedWorkspaceGraphDoesNotBlockDocumentAnalysis(t *testing.T) {
  	root := t.TempDir()
  	s := &server{
-@@ -383,7 +372,7 @@ func TestPublishMakesAnalysisReadyBeforeLint(t *testing.T) {
+ 		workspaces: map[string]*workspaceIndex{
+ 			root: {root: root, diagnosticsReady: make(chan struct{})},
+ 		},
+ 	}
+-	doc := &document{Root: root}
++	doc := &document{Root: root, Path: "other.pwn", Entry: "main.pwn"}
+ 	started := time.Now()
+-	graph, err := s.workspaceGraphIfReady(doc)
++	graph, err := s.entryAnalysis(context.Background(), doc)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -362,7 +351,6 @@ func TestPublishMakesAnalysisReadyBeforeLint(t *testing.T) {
+ 		out:        &output,
+ 		documents:  map[string]*document{doc.URI: doc},
+ 		snapshot:   query.New(query.Document{URI: uri, Text: text, Version: 1}),
+-		parseCache: lintproject.NewParseCache(),
+ 		tokenCache: preprocess.NewTokenCache(),
+ 		lint: func(context.Context, *document, *lintproject.ParseCache, *analysis.Result) ([]diagnostic.Diagnostic, error) {
+ 			close(lintStarted)
+@@ -383,7 +371,7 @@ func TestPublishMakesAnalysisReadyBeforeLint(t *testing.T) {
  	if err := s.documentDiagnostics(context.Background(), json.RawMessage("1"), params); err != nil {
  		t.Fatal(err)
  	}
@@ -1647,6 +2407,22 @@ index 696891c..0f02aca 100644
  		t.Fatalf("partial diagnostic result missing: %s", output.String())
  	}
  	select {
+@@ -410,7 +398,6 @@ func TestPublishCancelsLint(t *testing.T) {
+ 	s := &server{
+ 		documents:  map[string]*document{doc.URI: doc},
+ 		snapshot:   query.New(query.Document{URI: uri, Text: text, Version: 1}),
+-		parseCache: lintproject.NewParseCache(),
+ 		tokenCache: preprocess.NewTokenCache(),
+ 		lint: func(ctx context.Context, _ *document, _ *lintproject.ParseCache, _ *analysis.Result) ([]diagnostic.Diagnostic, error) {
+ 			close(lintStarted)
+@@ -440,7 +427,6 @@ func TestPublishEmitsAnalysisTrace(t *testing.T) {
+ 	s := &server{
+ 		documents:  map[string]*document{doc.URI: doc},
+ 		snapshot:   query.New(query.Document{URI: uri, Text: text, Version: 2}),
+-		parseCache: lintproject.NewParseCache(),
+ 		tokenCache: preprocess.NewTokenCache(),
+ 		analysisTrace: func(gotURI string, version int, event analysis.TraceEvent) {
+ 			if gotURI != doc.URI || version != doc.Version {
 diff --git a/lsp/signature.go b/lsp/signature.go
 index 6a1296c..c97a8c6 100644
 --- a/lsp/signature.go
@@ -1704,7 +2480,7 @@ index 6a1296c..c97a8c6 100644
  		for _, occurrence := range occurrences {
  			if occurrence.declaration {
 diff --git a/lsp/workspace.go b/lsp/workspace.go
-index f834c01..c0f68d5 100644
+index f834c01..7886d51 100644
 --- a/lsp/workspace.go
 +++ b/lsp/workspace.go
 @@ -2,6 +2,7 @@ package lsp
@@ -1715,15 +2491,32 @@ index f834c01..c0f68d5 100644
  	"encoding/json"
  	"fmt"
  	"os"
-@@ -80,6 +81,7 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+@@ -80,15 +81,22 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
  		previous: previous,
  	}
  	s.workspaces[doc.Root] = index
 +	s.interactiveRevision++
++	tokenCache := s.tokenCache
++	var trace func(analysis.TraceEvent)
  	open := make(map[string][]byte)
  	for _, current := range s.documents {
  		if current.Root == doc.Root {
-@@ -100,6 +102,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+-			open[workspacePathKey(current.Path)] = append([]byte(nil), current.text()...)
++			key := workspacePathKey(current.Path)
++			open[key] = current.text()
++			if key == workspacePathKey(doc.Entry) {
++				trace = s.documentTrace(current)
++			}
+ 		}
+ 	}
+ 	s.mu.Unlock()
+ 
+-	s.workers.Go(func() {
++	s.runAnalysis(func() {
+ 		defer cancel()
+ 		diagnosticsClosed := false
+ 		closeDiagnostics := func() {
+@@ -100,6 +108,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
  		defer func() {
  			closeDiagnostics()
  			close(index.ready)
@@ -1735,7 +2528,35 @@ index f834c01..c0f68d5 100644
  		}()
  		if delay > 0 {
  			timer := time.NewTimer(delay)
-@@ -159,7 +166,7 @@ func (s *server) restartWorkspaceIndex(doc *document) {
+@@ -114,10 +127,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 		}
+ 		if doc.Entry != "" {
+ 			graph, diagnosticErr := analyzeWorkspaceEntry(
+-				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, s.tokenCache, previous,
++				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, tokenCache, previous, trace,
+ 			)
+ 			s.mu.Lock()
+ 			index.graph = graph
++			index.previous = nil
+ 			index.diagnosticErr = diagnosticErr
+ 			s.mu.Unlock()
+ 			closeDiagnostics()
+@@ -132,12 +146,12 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 				s.requestDiagnosticRefresh()
+ 			}
+ 			index.files, index.err = analyzeWorkspaceFiles(
+-				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, s.tokenCache,
++				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, tokenCache,
+ 			)
+ 			return
+ 		}
+ 		index.files, index.err = analyzeWorkspaceFiles(
+-			ctx, doc.Root, "", open, doc.Includes, doc.Names, s.tokenCache,
++			ctx, doc.Root, "", open, doc.Includes, doc.Names, tokenCache,
+ 		)
+ 		index.diagnosticErr = index.err
+ 		closeDiagnostics()
+@@ -159,7 +173,7 @@ func (s *server) restartWorkspaceIndex(doc *document) {
  	}
  	delete(s.workspaces, doc.Root)
  	s.mu.Unlock()
@@ -1744,26 +2565,95 @@ index f834c01..c0f68d5 100644
  }
  
  func reusableWorkspaceGraph(index *workspaceIndex) *analysis.Result {
-@@ -257,10 +264,12 @@ func analyzeWorkspaceEntry(
+@@ -184,7 +198,7 @@ func buildWorkspaceIndex(
+ 	var graph *analysis.Result
+ 	var err error
+ 	if entry != "" {
+-		graph, err = analyzeWorkspaceEntry(ctx, root, entry, open, includes, names, tokenCache, nil)
++		graph, err = analyzeWorkspaceEntry(ctx, root, entry, open, includes, names, tokenCache, nil, nil)
+ 		if err != nil {
+ 			return nil, nil, err
+ 		}
+@@ -218,6 +232,7 @@ func analyzeWorkspaceFiles(
+ 	paths = selected
+ 	sort.Strings(paths)
+ 	snapshot := query.New()
++	navigation := make(map[coresource.URI]*analysis.Result, len(paths))
+ 	for _, path := range paths {
+ 		if err := ctx.Err(); err != nil {
+ 			return nil, err
+@@ -227,7 +242,23 @@ func analyzeWorkspaceFiles(
+ 			continue
+ 		}
+ 		uri := coresource.FileURI(path)
+-		snapshot, _ = snapshot.Update(query.Document{URI: uri, Text: text, Version: 1})
++		if entry != "" {
++			// The entry supplies project diagnostics. Other programs contribute
++			// their own symbols and references only. Index one at a time so their
++			// include trees never accumulate in a workspace snapshot.
++			result, err := analysis.IndexSourceContext(ctx, text, analysis.Options{
++				URI: uri, Includes: includes, TokenCache: tokenCache, MaxOutputTokens: analysisOutputTokenLimit,
++			})
++			if err != nil {
++				return nil, err
++			}
++			navigation[uri] = result
++			continue
++		}
++		snapshot, _ = snapshot.UpdateOwned(query.Document{URI: uri, Text: text, Version: 1})
++	}
++	if entry != "" {
++		return navigation, nil
+ 	}
+ 	workspace, err := snapshot.AnalyzeWorkspace(ctx, analysis.Options{
+ 		Includes: includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
+@@ -236,6 +267,11 @@ func analyzeWorkspaceFiles(
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	// Manifest-free projects also need cross-file diagnostic resolution.
++	// Keep its results, then release the intermediate expansion buffers.
++	for uri, file := range workspace.Files {
++		workspace.Files[uri] = file.WithoutExpandedSyntax()
++	}
+ 	return workspace.Files, nil
+ }
+ 
+@@ -248,6 +284,7 @@ func analyzeWorkspaceEntry(
+ 	names sema.Resolver,
+ 	tokenCache *preprocess.TokenCache,
+ 	previous *analysis.Result,
++	trace func(analysis.TraceEvent),
+ ) (*analysis.Result, error) {
+ 	text, ok := open[workspacePathKey(entry)]
+ 	var err error
+@@ -257,11 +294,17 @@ func analyzeWorkspaceEntry(
  			return nil, err
  		}
  	}
+-	return analysis.AnalyzeContext(ctx, text, analysis.Options{
 +	// pawn-analysis 0.30.3 can retain stale argument diagnostics when reusing
-+	// compatible expansions. Keep token/trivia caches but rebuild changed code.
- 	return analysis.AnalyzeContext(ctx, text, analysis.Options{
++	// compatible expansions. Keep declaration caches but rebuild changed code.
++	graph, err := analysis.AnalyzeContext(ctx, text, analysis.Options{
  		URI: coresource.FileURI(entry), Includes: workspaceOverlayResolver{base: includes, open: open}, Names: names, RetainExpanded: true,
 -		Revision: root, MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
 -		ReuseCompatibleExpansion: true, CollectFunctionFacts: true,
 +		Revision: workspaceAnalysisRevision(root, entry, open), MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
-+		ReuseCompatibleExpansion: false, CollectFunctionFacts: true,
++		ReuseCompatibleExpansion: false, CollectFunctionFacts: true, Trace: trace,
  	})
++	if err != nil {
++		return nil, err
++	}
++	return graph.WithoutExpandedSyntax(), nil
  }
  
-@@ -309,35 +318,41 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+ type workspaceOverlayResolver struct {
+@@ -309,35 +352,42 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  	queryText := strings.ToLower(params.Query)
  	items := make([]map[string]any, 0)
  	seen := make(map[string]bool)
 -	for uri, result := range s.workspaceResults() {
++	indexesByURI := make(lineIndexSet)
 +	for _, result := range s.workspaceResults() {
  		if result == nil || result.Symbols == nil {
  			continue
@@ -1811,7 +2701,7 @@ index f834c01..c0f68d5 100644
 +				items = append(items, map[string]any{
 +					"name": item.Name, "kind": symbolKind(item.Kind), "containerName": container,
 +					"location": map[string]any{
-+						"uri": uri.String(), "range": offsetRange(text, int(item.Span.Start), int(item.Span.End)),
++						"uri": uri.String(), "range": offsetRangeWithIndex(indexesByURI.forURI(uri, text), int(item.Span.Start), int(item.Span.End)),
 +					},
 +				})
  			}
@@ -1824,7 +2714,7 @@ index f834c01..c0f68d5 100644
  		}
  	}
  	sort.Slice(items, func(i, j int) bool {
-@@ -349,9 +364,13 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -349,9 +399,13 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  }
  
  func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
@@ -1839,7 +2729,7 @@ index f834c01..c0f68d5 100644
  		if result == nil || result.Symbols == nil || result.Preprocess == nil {
  			continue
  		}
-@@ -432,7 +451,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
+@@ -432,7 +486,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
  			indexes[label] = index
  		}
  	}
@@ -1848,7 +2738,7 @@ index f834c01..c0f68d5 100644
  		if result == nil || result.Symbols == nil {
  			continue
  		}
-@@ -519,3 +538,22 @@ func skipWorkspaceDirectory(name string) bool {
+@@ -519,3 +573,22 @@ func skipWorkspaceDirectory(name string) bool {
  func workspaceSourceExtension(extension string) bool {
  	return strings.EqualFold(extension, ".pwn") || strings.EqualFold(extension, ".inc")
  }
@@ -1873,7 +2763,7 @@ index f834c01..c0f68d5 100644
 +}
 diff --git a/lsp/workspace_diagnostics_reuse_test.go b/lsp/workspace_diagnostics_reuse_test.go
 new file mode 100644
-index 0000000..594cd73
+index 0000000..327d72a
 --- /dev/null
 +++ b/lsp/workspace_diagnostics_reuse_test.go
 @@ -0,0 +1,49 @@
@@ -1912,7 +2802,7 @@ index 0000000..594cd73
 +			text = strings.Replace(text, "Add(1, 2)", "Add(1)", 1)
 +		}
 +		current, err := analyzeWorkspaceEntry(context.Background(), projectRoot, resolvedEntry,
-+			map[string][]byte{workspacePathKey(entry): []byte(text)}, includes, nil, cache, previous)
++			map[string][]byte{workspacePathKey(entry): []byte(text)}, includes, nil, cache, previous, nil)
 +		if err != nil {
 +			t.Fatal(err)
 +		}
@@ -1926,3 +2816,52 @@ index 0000000..594cd73
 +		previous = current
 +	}
 +}
+diff --git a/lsp/workspace_test.go b/lsp/workspace_test.go
+index 56a32ea..d5731e3 100644
+--- a/lsp/workspace_test.go
++++ b/lsp/workspace_test.go
+@@ -160,7 +160,7 @@ func TestWorkspaceEntryUsesOpenInclude(t *testing.T) {
+ 	includes, _, projectRoot, entry := loadProjectContext(mainPath)
+ 	graph, err := analyzeWorkspaceEntry(context.Background(), projectRoot, entry, map[string][]byte{
+ 		workspacePathKey(includePath): []byte("stock OpenVersion() {}\n"),
+-	}, includes, nil, nil, nil)
++	}, includes, nil, nil, nil, nil)
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -181,7 +181,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
+ 	first := []byte("stock First(value) { return value + 1; }\nstock Second(value) { return value + 2; }\n")
+ 	previous, err := analyzeWorkspaceEntry(
+ 		context.Background(), root, entry, map[string][]byte{workspacePathKey(entry): first},
+-		nil, nil, nil, nil,
++		nil, nil, nil, nil, nil,
+ 	)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -189,7 +189,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
+ 	second := []byte("stock First(value) { return value + 3; }\nstock Second(value) { return value + 2; }\n")
+ 	current, err := analyzeWorkspaceEntry(
+ 		context.Background(), root, entry, map[string][]byte{workspacePathKey(entry): second},
+-		nil, nil, nil, previous,
++		nil, nil, nil, previous, nil,
+ 	)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -456,7 +456,7 @@ func TestRealProjectIncrementalAnalysisLatency(t *testing.T) {
+ 	tokenCache := preprocess.NewTokenCache()
+ 	previous, err := analyzeWorkspaceEntry(
+ 		context.Background(), projectRoot, resolvedEntry,
+-		map[string][]byte{workspacePathKey(entry): text}, includes, nil, tokenCache, nil,
++		map[string][]byte{workspacePathKey(entry): text}, includes, nil, tokenCache, nil, nil,
+ 	)
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -538,7 +538,7 @@ func BenchmarkRealProjectWarmLint(b *testing.B) {
+ 	graph, err := analyzeWorkspaceEntry(
+ 		context.Background(), projectRoot, resolvedEntry,
+ 		map[string][]byte{workspacePathKey(entry): text}, includes, nil,
+-		preprocess.NewTokenCache(), nil,
++		preprocess.NewTokenCache(), nil, nil,
+ 	)
+ 	if err != nil {
+ 		b.Fatal(err)

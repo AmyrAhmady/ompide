@@ -170,6 +170,9 @@ try {
   });
   runGo([
     "test", "-mod=vendor",
+    "github.com/pawnkit/pawn-analysis",
+    "github.com/pawnkit/pawn-analysis/preprocess",
+    "github.com/pawnkit/pawnlint/pkg/editor",
     "github.com/pawnkit/pawn-project/paths",
     "github.com/pawnkit/pawn-parser",
     "github.com/pawnkit/pawnfmt",
