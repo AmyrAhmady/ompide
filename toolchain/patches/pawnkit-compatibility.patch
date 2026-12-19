@@ -453,7 +453,15 @@
 +}
 --- a/vendor/github.com/pawnkit/pawn-analysis/analysis.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/analysis.go
-@@ -76,6 +76,7 @@ type Result struct {
+@@ -30,6 +30,7 @@ type Options struct {
+ 	SkipSemantics        bool
+ 	CollectFunctionFacts bool
+ 	TokenCache           *preprocess.TokenCache
++	DiscardIncludeTokens bool
+ 	Previous             *Result
+ 	// PreviousEdit is the byte edit that produced the current source.
+ 	PreviousEdit *preprocess.CompatibleEdit
+@@ -76,6 +77,7 @@ type Result struct {
  	reuseLocalSemantics  bool
  	conditionalMacroEnds map[int]int
  	revision             string
@@ -461,6 +469,24 @@
  }
  
  // Analyze runs the shared per-file pipeline.
+@@ -129,11 +131,12 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+ 	}
+ 	if err == nil && !reusedPreprocess {
+ 		pre, err = preprocess.RunContext(ctx, text, preprocess.Options{
+-			URI:             uri.String(),
+-			Resolver:        opts.Includes,
+-			Predefined:      opts.Predefined,
+-			MaxOutputTokens: opts.MaxOutputTokens,
+-			TokenCache:      opts.TokenCache,
++			URI:                  uri.String(),
++			Resolver:             opts.Includes,
++			Predefined:           opts.Predefined,
++			MaxOutputTokens:      opts.MaxOutputTokens,
++			TokenCache:           opts.TokenCache,
++			DiscardIncludeTokens: opts.DiscardIncludeTokens,
+ 		})
+ 	}
+ 	if reusedPreprocess {
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/compact_result.go
 @@ -0,0 +1,57 @@
@@ -599,6 +625,60 @@
 +		t.Fatalf("cancel: %v", err)
 +	}
 +}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/bounded_cache_test.go
+@@ -0,0 +1,51 @@
++package preprocess
++
++import (
++	"reflect"
++	"testing"
++)
++
++func TestBoundedCacheRequiresRepeatedContent(t *testing.T) {
++	content := []byte("new x;\n")
++	limit := tokenCount(NewTokenCache().tokenize("header", content))
++	cache := NewBoundedTokenCache(limit)
++	first := cache.tokenize("header", content)
++	if cache.used != 0 || cache.entries["header"].tokens != nil {
++		t.Fatal("one-off input retained tokens")
++	}
++	second := cache.tokenize("header", content)
++	third := cache.tokenize("header", content)
++	if !reflect.DeepEqual(first, second) || &third[0] != &second[0] || cache.used != limit {
++		t.Fatal("repeated input did not use the bounded cache")
++	}
++	cache.tokenize("extra", content)
++	cache.tokenize("extra", content)
++	if cache.entries["extra"].tokens != nil || cache.used > limit {
++		t.Fatal("exceeded token limit")
++	}
++	changed := cache.tokenize("header", []byte("return 2;\n"))
++	if cache.used != 0 || reflect.DeepEqual(changed, second) {
++		t.Fatal("changed input kept a stale lexer view")
++	}
++}
++
++func TestDiscardIncludeTokensPreservesExpansion(t *testing.T) {
++	src := []byte("#include <a>\n#include <a>\nmain() { return VALUE; }\n")
++	opts := Options{Resolver: MapResolver{
++		"a": []byte("#include <b>\n"),
++		"b": []byte("#define VALUE 42\n"),
++	}}
++	want := Run(src, opts)
++	opts.TokenCache = NewBoundedTokenCache(100)
++	opts.DiscardIncludeTokens = true
++	got := Run(src, opts)
++	for i := 1; i < len(want.Files); i++ {
++		if len(want.Files[i].Tokens) == 0 {
++			t.Fatal("missing original include tokens")
++		}
++		want.Files[i].Tokens = nil
++	}
++	if len(want.Files) != 5 || !reflect.DeepEqual(got, want) {
++		t.Fatal("discarding lexer views changed preprocessing")
++	}
++}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
 @@ -28,15 +28,16 @@ func (e *engine) diag(f *frame, code Code, severity diagnostic.Severity, message
@@ -625,27 +705,126 @@
  func (e *engine) handleDirectiveLine(f *frame) {
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
-@@ -29,6 +29,9 @@ type Options struct {
+@@ -29,6 +29,12 @@ type Options struct {
  	MaxConditionalDepth int
  	MaxIncludeDepth     int
  	MaxOutputTokens     int
 +	// RootOutputOnly still processes includes and counts their expansion
 +	// against the output limit, but omits their emitted text and tokens.
 +	RootOutputOnly bool
++	// DiscardIncludeTokens keeps source bytes and origin spans, but releases
++	// each included file's lexer view once the preprocessor leaves its frame.
++	DiscardIncludeTokens bool
  }
  
  const (
-@@ -321,6 +324,7 @@ type engine struct {
+@@ -291,24 +297,13 @@ func (f *frame) currentActive() bool {
+ 	return f.condStack[len(f.condStack)-1].branchActive
+ }
+ 
+-type hideSet map[string]bool
+-
+-func (h hideSet) with(name string) hideSet {
+-	next := make(hideSet, len(h)+1)
+-	for k := range h {
+-		next[k] = true
+-	}
+-	next[name] = true
+-	return next
+-}
+-
+ type engine struct {
+ 	ctx          context.Context
+ 	cancellable  bool
+ 	cancelled    error
+ 	steps        uint32
+ 	macros       *macroTable
+-	out          []token.Token
++	out          outputBuilder
+ 	expandedBuf  []byte
+ 	branches     []Branch
+ 	includes     []Include
+@@ -321,6 +316,8 @@ type engine struct {
  	stopped      bool
  	includeStack map[string]int
  	condition    *conditionExpansion
 +	captures     []ptok
++	objectStack  []ptok
  
  	depthLimitWarned bool
  }
+@@ -372,16 +369,12 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
+ 		return nil, err
+ 	}
+ 	e.files[0].Tokens = originalTokens
+-	outputCapacity := min(len(originalTokens), opts.MaxOutputTokens+1)
+-	e.out = make([]token.Token, 0, outputCapacity)
+ 	e.expandedBuf = make([]byte, 0, len(src))
+ 	root := &frame{fileIndex: 0, source: src, toks: originalTokens, uri: opts.URI, lineStart: true}
+ 	e.run(root)
+ 	if e.cancelled != nil {
+ 		return nil, e.cancelled
+ 	}
+-	e.appendEOF()
+-	e.backfillPositions()
+ 
+ 	return &Result{
+ 		Files:                 e.files,
+@@ -390,7 +383,7 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
+ 		OriginalTokens:        originalTokens,
+ 		OriginalCompactTokens: originalCompactTokens,
+ 		OriginalTrivia:        originalTrivia,
+-		ExpandedTokens:        e.out,
++		ExpandedTokens:        e.out.finish(e.expandedBuf),
+ 		Branches:              e.branches,
+ 		Includes:              e.includes,
+ 		MacroInvocations:      e.invocations,
+@@ -416,24 +409,6 @@ func (e *engine) pollCancellation() bool {
+ 	return false
+ }
+ 
+-func (e *engine) appendEOF() {
+-	if n := len(e.out); n > 0 && e.out[n-1].Kind == token.EOF {
+-		return
+-	}
+-	end := token.Position{Offset: len(e.expandedBuf)}
+-	e.out = append(e.out, token.Token{Kind: token.EOF, Start: end, End: end})
+-}
+-
+-// backfillPositions computes Line/Col for every expanded token's Start/End
+-// from the final synthesized buffer, now that its length is fixed.
+-func (e *engine) backfillPositions() {
+-	lm := token.NewLineMap(e.expandedBuf)
+-	for i := range e.out {
+-		e.out[i].Start = lm.Position(uint32(e.out[i].Start.Offset)) //nolint:gosec // bounded by expandedBuf length.
+-		e.out[i].End = lm.Position(uint32(e.out[i].End.Offset))     //nolint:gosec // bounded by expandedBuf length.
+-	}
+-}
+-
+ func (e *engine) run(f *frame) {
+ 	for !f.atEnd() && !e.stopped && !f.endinput {
+ 		if e.pollCancellation() {
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/expand.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/expand.go
-@@ -54,6 +54,9 @@ func (e *engine) appendOut(t ptok) {
+@@ -1,6 +1,8 @@
+ package preprocess
+ 
+ import (
++	"slices"
++
+ 	"github.com/pawnkit/pawn-parser/token"
+ 	"github.com/pawnkit/pawnkit-core/diagnostic"
+ )
+@@ -21,7 +23,7 @@ func (e *engine) emitActive(f *frame) {
+ 			}
+ 			switch m.Kind {
+ 			case MacroObjectLike:
+-				e.expandObjectAt(f, tok, m)
++				e.expandObject(f, invocationSpan(f.fileIndex, tok, tok), m, nil, 1)
+ 				return
+ 			case MacroFunctionLike:
+ 				if f.cur().Kind == token.LParen {
+@@ -54,37 +56,20 @@ func (e *engine) appendOut(t ptok) {
  		e.condition.tokens = append(e.condition.tokens, t)
  		return
  	}
@@ -655,7 +834,71 @@
  	if len(e.expandedBuf) > 0 {
  		e.expandedBuf = append(e.expandedBuf, ' ')
  	}
-@@ -217,7 +220,7 @@ func substituteParams(m Macro, args [][]ptok, inv token.Span) []ptok {
+ 	start := len(e.expandedBuf)
+ 	e.expandedBuf = append(e.expandedBuf, t.text...)
+-	out := t.Token
+-	if out.Origin == nil {
+-		out.Origin = &token.Origin{
+-			Span: token.Span{File: t.file, Start: out.Start, End: out.End},
++	if t.Origin == nil {
++		t.Origin = &token.Origin{
++			Span: token.Span{File: t.file, Start: t.Start, End: t.End},
+ 		}
+ 	}
+-	out.Start = token.Position{Offset: start}
+-	out.End = token.Position{Offset: start + len(t.text)}
+-	out.LeadingTrivia = nil
+-	out.TrailingTrivia = nil
+-	e.reserveOutputToken()
+-	e.out = append(e.out, out)
+-}
+-
+-func (e *engine) reserveOutputToken() {
+-	if len(e.out) < cap(e.out) {
+-		return
+-	}
+-	limit := e.opts.MaxOutputTokens + 1
+-	capacity := max(64, cap(e.out)*2)
+-	if capacity > limit {
+-		capacity = limit
+-	}
+-	next := make([]token.Token, len(e.out), capacity)
+-	copy(next, e.out)
+-	e.out = next
++	e.out.add(t.Kind, start, len(e.expandedBuf), t.Origin)
+ }
+ 
+ func (e *engine) appendAllOut(toks []ptok) {
+@@ -116,13 +101,22 @@ func nestedInvocationSpan(start, end ptok) token.Span {
+ 	return token.Span{File: start.file, Start: start.Start, End: end.End}
+ }
+ 
+-func (e *engine) expandObjectAt(f *frame, tok token.Token, m Macro) {
+-	inv := invocationSpan(f.fileIndex, tok, tok)
+-	body := make([]ptok, len(m.Body))
+-	for i, bt := range m.Body {
+-		body[i] = wrapOrigin(bt, inv, m.Name)
++// An object replacement is read only while it and its nested macros are
++// being scanned. Keep the active prefix intact for nested lookahead and
++// reuse the remaining storage for the next invocation.
++func (e *engine) expandObject(f *frame, inv token.Span, m Macro, tail *expansionCursor, depth int) {
++	start := len(e.objectStack)
++	e.objectStack = slices.Grow(e.objectStack, len(m.Body))
++	for _, bt := range m.Body {
++		e.objectStack = append(e.objectStack, wrapOrigin(bt, inv, m.Name))
+ 	}
+-	e.expandInvocation(f, inv, body, m.Name)
++	body := e.objectStack[start:]
++	if tail == nil {
++		e.expandInvocation(f, inv, body, m.Name)
++	} else {
++		e.expandReplacement(f, body, tail, m.Name, depth)
++	}
++	e.objectStack = e.objectStack[:start]
+ }
+ 
+ func (e *engine) expandFunctionAt(f *frame, tok token.Token, m Macro) {
+@@ -217,7 +211,7 @@ func substituteParams(m Macro, args [][]ptok, inv token.Span) []ptok {
  	if m.textualBody {
  		return substituteText(m, args, inv)
  	}
@@ -664,8 +907,58 @@
  	for _, bt := range m.Body {
  		if bt.Kind == token.MacroParam {
  			if idx, isParam := parseParamIndex(bt.text); isParam {
-@@ -352,9 +355,9 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
- 		if t.Kind == token.Identifier && !hide[t.text] {
+@@ -252,7 +246,7 @@ func (e *engine) expandInvocation(f *frame, inv token.Span, toks []ptok, name st
+ 	e.recordInvocation(inv)
+ 	start := len(e.expandedBuf)
+ 	sourcePos := f.pos
+-	e.expandReplacement(f, toks, &expansionCursor{frame: f}, hideSet{}.with(name), 1)
++	e.expandReplacement(f, toks, &expansionCursor{frame: f}, name, 1)
+ 	if f.pos > sourcePos {
+ 		e.invocations[index].Range.End = f.toks[f.pos-1].End.Offset
+ 	}
+@@ -272,6 +266,18 @@ type expansionCursor struct {
+ 	pos    int
+ 	tail   *expansionCursor
+ 	frame  *frame
++	macro  string
++}
++
++// A macro stays disabled while its replacement is being rescanned, even
++// if a nested invocation has consumed the rest of that cursor's tokens.
++func (c *expansionCursor) hides(name string) bool {
++	for ; c != nil; c = c.tail {
++		if c.macro == name {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ func (c *expansionCursor) peek(offset int, pattern bool) (ptok, bool) {
+@@ -321,7 +327,7 @@ func (e *engine) consumeNested(f *frame, cursor *expansionCursor, start, end pto
+ 	return inv
+ }
+ 
+-func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor, hide hideSet, depth int) {
++func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor, name string, depth int) {
+ 	if depth > e.opts.MaxExpansionDepth {
+ 		e.truncated = true
+ 		if !e.depthLimitWarned {
+@@ -338,7 +344,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+ 		e.appendAllOut(toks)
+ 		return
+ 	}
+-	cursor := &expansionCursor{tokens: toks, tail: tail}
++	cursor := &expansionCursor{tokens: toks, tail: tail, macro: name}
+ 	for cursor.pos < len(toks) {
+ 		if e.truncated || e.pollCancellation() {
+ 			break
+@@ -349,16 +355,16 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+ 			e.appendOut(t)
+ 			continue
+ 		}
+-		if t.Kind == token.Identifier && !hide[t.text] {
++		if t.Kind == token.Identifier && !cursor.hides(t.text) {
  			if m, ok := e.macros.lookup(t.text); ok {
  				if m.pattern != nil {
 -					args, consumed, matched := matchPattern(m, func(index int) (ptok, bool) {
@@ -676,6 +969,233 @@
  					if matched {
  						last, _ := cursor.peek(consumed-1, true)
  						inv := e.consumeNested(f, cursor, t, last, consumed)
+-						e.expandReplacement(f, substituteParams(m, args, inv), cursor, hide.with(m.Name), depth+1)
++						e.expandReplacement(f, substituteParams(m, args, inv), cursor, m.Name, depth+1)
+ 						continue
+ 					}
+ 					e.appendOut(t)
+@@ -366,12 +372,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+ 				}
+ 				switch m.Kind {
+ 				case MacroObjectLike:
+-					inv := nestedInvocationSpan(t, t)
+-					body := make([]ptok, len(m.Body))
+-					for j, bt := range m.Body {
+-						body[j] = wrapOrigin(bt, inv, m.Name)
+-					}
+-					e.expandReplacement(f, body, cursor, hide.with(m.Name), depth+1)
++					e.expandObject(f, nestedInvocationSpan(t, t), m, cursor, depth+1)
+ 					continue
+ 				case MacroFunctionLike:
+ 					if next, ok := cursor.peek(0, false); ok && next.Kind == token.LParen {
+@@ -380,7 +381,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+ 							last, _ := cursor.peek(consumed-1, false)
+ 							inv := e.consumeNested(f, cursor, t, last, consumed)
+ 							sub := substituteParams(m, args, inv)
+-							e.expandReplacement(f, sub, cursor, hide.with(m.Name), depth+1)
++							e.expandReplacement(f, sub, cursor, m.Name, depth+1)
+ 							continue
+ 						}
+ 					}
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/ifexpr.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/ifexpr.go
+@@ -24,7 +24,7 @@ func (e *engine) evalCondition(toks []token.Token, source []byte) (value int64,
+ 		macros: e.macros, opts: e.opts, condition: condition,
+ 	}
+ 	empty := &frame{}
+-	expansion.expandReplacement(empty, toPtoks(source, toks), &expansionCursor{frame: empty}, nil, 0)
++	expansion.expandReplacement(empty, toPtoks(source, toks), &expansionCursor{frame: empty}, "", 0)
+ 	e.steps = expansion.steps
+ 	if expansion.cancelled != nil {
+ 		e.cancelled = expansion.cancelled
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/includes.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/includes.go
+@@ -74,9 +74,11 @@ func (e *engine) handleInclude(f *frame, hash token.Token, optional bool) {
+ 				e.stopped = true
+ 				return
+ 			}
+-			e.files = append(e.files, FileInfo{
+-				URI: uri, Depth: f.depth + 1, Content: content, Tokens: tokens,
+-			})
++			info := FileInfo{URI: uri, Depth: f.depth + 1, Content: content}
++			if !e.opts.DiscardIncludeTokens {
++				info.Tokens = tokens
++			}
++			e.files = append(e.files, info)
+ 			inc.ChildFile = childIndex
+ 			inc.HasChildFile = true
+ 
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/output.go
+@@ -0,0 +1,53 @@
++package preprocess
++
++import "github.com/pawnkit/pawn-parser/token"
++
++// Expanded tokens have no trivia. Store only line-map offsets until we
++// know the final token count, which can dwarf the input after #include.
++type outputToken struct {
++	origin     *token.Origin
++	start, end uint32
++	kind       token.Kind
++}
++
++type outputBuilder struct {
++	blocks [][]outputToken
++	count  int
++}
++
++func (b *outputBuilder) add(kind token.Kind, start, end int, origin *token.Origin) {
++	n := len(b.blocks)
++	if n == 0 || len(b.blocks[n-1]) == cap(b.blocks[n-1]) {
++		// Cap the block size to grow without copying previous blocks.
++		size := min(max(64, b.count), 2048)
++		b.blocks = append(b.blocks, make([]outputToken, 0, size))
++		n++
++	}
++	b.blocks[n-1] = append(b.blocks[n-1], outputToken{
++		kind: kind, origin: origin,
++		start: uint32(start), end: uint32(end), //nolint:gosec // LineMap uses uint32 offsets.
++	})
++	b.count++
++}
++
++func (b *outputBuilder) finish(source []byte) []token.Token {
++	lines := token.NewLineMap(source)
++	out := make([]token.Token, b.count+1)
++	i := 0
++	for index, block := range b.blocks {
++		for _, t := range block {
++			out[i] = token.Token{
++				Kind: t.kind, Origin: t.origin,
++				Start: lines.Position(t.start), End: lines.Position(t.end),
++			}
++			i++
++		}
++		b.blocks[index] = nil
++	}
++	if i > 0 && out[i-1].Kind == token.EOF {
++		return out[:i]
++	}
++	end := lines.Position(uint32(len(source))) //nolint:gosec // LineMap uses uint32 offsets.
++	out[i] = token.Token{Kind: token.EOF, Start: end, End: end}
++	return out
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/output_memory_test.go
+@@ -0,0 +1,112 @@
++package preprocess_test
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawn-parser/token"
++)
++
++func TestExpandedTokensAcrossIncludeBlocks(t *testing.T) {
++	const prefix = "#define NUM 42\n"
++	const line = "new field = NUM;\n"
++	const expanded = "new field = 42 ; "
++	const count = 3000
++	src := []byte("#include <fields>\nend;")
++	include := []byte(prefix + strings.Repeat(line, count))
++	opts := preprocess.Options{Resolver: preprocess.MapResolver{"fields": include}}
++	result := preprocess.Run(src, opts)
++	if got := string(result.ExpandedSource); got != strings.Repeat(expanded, count)+"end ;" {
++		t.Fatal("unexpected expansion across blocks")
++	}
++	if got := len(result.ExpandedTokens); got != count*5+3 {
++		t.Fatalf("got %d expanded tokens", got)
++	}
++	for i := range count {
++		item := result.ExpandedTokens[i*5+3]
++		offset := i*len(expanded) + len("new field = ")
++		if item.Kind != token.IntLiteral || item.Start != (token.Position{Offset: offset, Line: 1, Col: offset + 1}) ||
++			item.End != (token.Position{Offset: offset + 2, Line: 1, Col: offset + 3}) {
++			t.Fatalf("invalid expanded position for item %d: %+v", i, item)
++		}
++		origin := item.Origin
++		if origin == nil || origin.Macro != "NUM" || origin.Span.File != 1 || origin.Span.Start.Line != i+2 ||
++			origin.Parent == nil || origin.Parent.Span.File != 1 || origin.Parent.Span.Start.Line != 1 {
++			t.Fatalf("invalid origin for item %d: %+v", i, origin)
++		}
++	}
++	opts.MaxOutputTokens = 4097
++	short := preprocess.Run(src, opts)
++	if !short.Truncated || len(short.ExpandedTokens) != opts.MaxOutputTokens+1 {
++		t.Fatalf("invalid token limit, got %d tokens", len(short.ExpandedTokens))
++	}
++	last := short.ExpandedTokens[opts.MaxOutputTokens]
++	if last.Kind != token.EOF || last.Start != last.End || last.Start.Offset != len(short.ExpandedSource) {
++		t.Fatalf("bad EOF after truncation: %+v", last)
++	}
++}
++
++func BenchmarkIncludeExpansion(b *testing.B) {
++	src := []byte("#include <fields>\n")
++	opts := preprocess.Options{
++		Resolver:   preprocess.MapResolver{"fields": []byte(strings.Repeat("new field = 1;\n", 20000))},
++		TokenCache: preprocess.NewTokenCache(),
++	}
++	preprocess.Run(src, opts)
++	b.ReportAllocs()
++	for b.Loop() {
++		preprocess.Run(src, opts)
++	}
++}
++
++func TestMacroRecursionThroughCursorChain(t *testing.T) {
++	const source = `#define SELF OTHER
++#define OTHER(%0) SELF %0 SELF
++#define START SELF(
++START 1) SELF(2)
++#define FLAG NEXT
++#define NEXT 1
++#if FLAG
++ok
++#endif
++`
++	result := preprocess.Run([]byte(source), preprocess.Options{})
++	if result.Truncated || len(result.Diagnostics) != 0 {
++		t.Fatalf("unexpected recursive expansion: %+v", result.Diagnostics)
++	}
++	if got, want := string(result.ExpandedSource), "SELF 1 SELF SELF 2 SELF ok"; got != want {
++		t.Fatalf("expanded source = %q, want %q", got, want)
++	}
++}
++
++func TestObjectReplacementsKeepTheirOwnOrigins(t *testing.T) {
++	const source = "#define START FIRST + SECOND + 3\n#define FIRST VAL + 1\n#define SECOND 2\n#define VAL 0\nSTART START"
++	result := preprocess.Run([]byte(source), preprocess.Options{})
++	if got, want := string(result.ExpandedSource), "0 + 1 + 2 + 3 0 + 1 + 2 + 3"; got != want {
++		t.Fatalf("expanded source = %q, want %q", got, want)
++	}
++	for i, start := range []int{strings.Index(source, "START START"), strings.LastIndex(source, "START")} {
++		for j, name := range []string{"VAL", "FIRST", "SECOND", "START"} {
++			origin := result.ExpandedTokens[i*7+j*2].Origin
++			if origin == nil || origin.Macro != name || origin.Span.Start.Offset != start {
++				t.Fatalf("wrong source origin for invocation %d, macro %s: %+v", i, name, origin)
++			}
++		}
++	}
++}
++
++func BenchmarkNestedObjectMacros(b *testing.B) {
++	const macros = "#define FIRST SECOND\n#define SECOND LAST\n#define LAST (3 + 4)\n"
++	src := []byte("#include <defs>\n")
++	opts := preprocess.Options{
++		RootOutputOnly: true,
++		Resolver:       preprocess.MapResolver{"defs": []byte(macros + strings.Repeat("FIRST\n", 5000))},
++		TokenCache:     preprocess.NewTokenCache(),
++	}
++	preprocess.Run(src, opts)
++	b.ReportAllocs()
++	for b.Loop() {
++		preprocess.Run(src, opts)
++	}
++}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
 @@ -10,11 +10,14 @@ import (
@@ -773,6 +1293,70 @@
 +		preprocess.Run(source, preprocess.Options{})
 +	}
 +}
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/tokencache.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/tokencache.go
+@@ -10,8 +10,9 @@ import (
+ )
+ 
+ type TokenCache struct {
+-	mu      sync.RWMutex
+-	entries map[string]tokenCacheEntry
++	mu          sync.RWMutex
++	entries     map[string]tokenCacheEntry
++	limit, used int
+ }
+ 
+ type tokenCacheEntry struct {
+@@ -23,6 +24,13 @@ func NewTokenCache() *TokenCache {
+ 	return &TokenCache{entries: make(map[string]tokenCacheEntry)}
+ }
+ 
++// NewBoundedTokenCache retains up to limit tokens and trivia for files
++// used more than once. One-off includes only need a fingerprint. The cache
++// is intended to be shared during a burst of related analyses.
++func NewBoundedTokenCache(limit int) *TokenCache {
++	return &TokenCache{limit: max(1, limit), entries: make(map[string]tokenCacheEntry)}
++}
++
+ func (c *TokenCache) tokenize(uri string, content []byte) []token.Token {
+ 	tokens, _ := c.tokenizeContext(context.Background(), false, uri, content)
+ 	return tokens
+@@ -44,7 +52,7 @@ func (c *TokenCache) tokenizeContext(
+ 	c.mu.RLock()
+ 	entry, ok := c.entries[uri]
+ 	c.mu.RUnlock()
+-	if ok && entry.hash == hash {
++	if ok && entry.tokens != nil && entry.hash == hash {
+ 		return entry.tokens, nil
+ 	}
+ 	var tokens []token.Token
+@@ -63,9 +71,25 @@ func (c *TokenCache) tokenizeContext(
+ 	}
+ 	if existing := c.entries[uri]; existing.tokens != nil && existing.hash == hash {
+ 		tokens = existing.tokens
+-	} else {
++	} else if c.limit == 0 {
++		c.entries[uri] = tokenCacheEntry{hash: hash, tokens: tokens}
++	} else if existing.hash != hash {
++		c.used -= tokenCount(existing.tokens)
++		if existing.tokens != nil || len(c.entries) < c.limit {
++			c.entries[uri] = tokenCacheEntry{hash: hash}
++		}
++	} else if cost := tokenCount(tokens); cost <= c.limit-c.used {
+ 		c.entries[uri] = tokenCacheEntry{hash: hash, tokens: tokens}
++		c.used += cost
+ 	}
+ 	c.mu.Unlock()
+ 	return tokens, nil
+ }
++
++func tokenCount(tokens []token.Token) int {
++	n := len(tokens)
++	for i := range tokens {
++		n += len(tokens[i].LeadingTrivia) + len(tokens[i].TrailingTrivia)
++	}
++	return n
++}
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/source_index.go
 @@ -0,0 +1,38 @@
@@ -795,7 +1379,7 @@
 +	file := registry.Intern(opts.URI)
 +	pre, err := preprocess.RunContext(ctx, text, preprocess.Options{
 +		URI: opts.URI.String(), Resolver: opts.Includes, Predefined: opts.Predefined, TokenCache: opts.TokenCache,
-+		MaxOutputTokens: opts.MaxOutputTokens, RootOutputOnly: true,
++		MaxOutputTokens: opts.MaxOutputTokens, RootOutputOnly: true, DiscardIncludeTokens: true,
 +	})
 +	if err != nil {
 +		return nil, err
@@ -814,6 +1398,169 @@
 +		Preprocess: &preprocess.Result{Source: text, Files: []preprocess.FileInfo{{URI: opts.URI.String(), Content: text}}},
 +	}, nil
 +}
+--- a/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
++++ b/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
+@@ -39,7 +39,7 @@ func (m *CompactModel) declareCompact(decl, nameNode syntax.NodeID, kind SymbolK
+ 		}
+ 		return
+ 	}
+-	for _, existing := range scope.symbols[name] {
++	for _, existing := range scope.add(symbol) {
+ 		if compactStateVariantsCoexist(m, existing, symbol) {
+ 			continue
+ 		}
+@@ -54,10 +54,6 @@ func (m *CompactModel) declareCompact(decl, nameNode syntax.NodeID, kind SymbolK
+ 	if kind == SymbolEnumRoot || kind == SymbolEnumEntry {
+ 		m.declSymbols[decl] = symbol
+ 	}
+-	if scope.symbols == nil {
+-		scope.symbols = make(map[string][]*CompactSymbol)
+-	}
+-	scope.symbols[name] = append(scope.symbols[name], symbol)
+ }
+ 
+ func (m *CompactModel) compactSymbolStates(decl syntax.NodeID, kind SymbolKind) ([]string, bool) {
+--- a/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_model.go
++++ b/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_model.go
+@@ -8,19 +8,19 @@ import (
+ 
+ type CompactSymbol struct {
+ 	Name      string
+-	Kind      SymbolKind
+-	Decl      syntax.NodeID
+-	NameNode  syntax.NodeID
+-	Scope     *CompactScope
+-	Ambiguous bool
+-	Function  syntax.NodeID
+ 	Tag       string
+ 	Tags      []string
+ 	States    []string
+-	StateRaw  bool
+-	Constant  bool
++	Scope     *CompactScope
++	Decl      syntax.NodeID
++	NameNode  syntax.NodeID
++	Function  syntax.NodeID
+ 	Value     syntax.NodeID
+ 	id        uint32
++	Kind      SymbolKind
++	Ambiguous bool
++	StateRaw  bool
++	Constant  bool
+ }
+ 
+ // IsCompactTestFunction reports a YSI test entry point.
+@@ -41,11 +41,43 @@ type CompactUnresolvedReference struct {
+ 
+ type CompactScope struct {
+ 	Parent  *CompactScope
+-	Node    syntax.NodeID
+ 	symbols map[string][]*CompactSymbol
++	small   []*CompactSymbol
++	Node    syntax.NodeID
+ 	id      uint32
+ }
+ 
++// Most blocks and parameter lists contain only a few distinct names.
++// Avoid a map and one slice allocation per name until lookup needs them.
++func (s *CompactScope) lookup(name string) []*CompactSymbol {
++	if s.symbols != nil {
++		return s.symbols[name]
++	}
++	for i, symbol := range s.small {
++		if symbol.Name == name {
++			return s.small[i : i+1 : i+1]
++		}
++	}
++	return nil
++}
++
++func (s *CompactScope) add(symbol *CompactSymbol) []*CompactSymbol {
++	existing := s.lookup(symbol.Name)
++	if s.symbols == nil {
++		if len(existing) == 0 && len(s.small) < 8 {
++			s.small = append(s.small, symbol)
++			return nil
++		}
++		s.symbols = make(map[string][]*CompactSymbol, len(s.small)+1)
++		for i, previous := range s.small {
++			s.symbols[previous.Name] = s.small[i : i+1 : i+1]
++		}
++		s.small = nil
++	}
++	s.symbols[symbol.Name] = append(existing, symbol)
++	return existing
++}
++
+ type compactNodeFacts struct {
+ 	resolved uint32
+ 	scope    uint32
+@@ -69,14 +101,21 @@ func BuildCompact(file *parser.CompactFile, tree *walk.CompactModel) *CompactMod
+ 	if tree == nil {
+ 		tree = walk.NewCompact("", file)
+ 	}
++	functions := len(tree.OfKind(parser.KindFunctionDefinition)) + len(tree.OfKind(parser.KindFunctionDeclaration))
++	parameters := len(tree.OfKind(parser.KindParameter))
++	symbols := functions + parameters + len(tree.OfKind(parser.KindVariableDeclarator)) +
++		len(tree.OfKind(parser.KindEnumDeclaration)) + len(tree.OfKind(parser.KindEnumEntry)) +
++		len(tree.OfKind(parser.KindLabelStatement))
+ 	model := &CompactModel{
+ 		File:        file,
+ 		Walk:        tree,
++		Symbols:     make([]*CompactSymbol, 0, symbols),
++		scopes:      make([]*CompactScope, 0, 1+functions+len(tree.OfKind(parser.KindBlock))),
+ 		facts:       make([]compactNodeFacts, tree.Tree.Len()),
+ 		references:  make(map[*CompactSymbol][]CompactReference),
+ 		declSymbols: make(map[syntax.NodeID]*CompactSymbol),
+ 		constants:   make(map[*CompactSymbol]int64),
+-		parameters:  make(map[syntax.NodeID][]*CompactSymbol),
++		parameters:  make(map[syntax.NodeID][]*CompactSymbol, min(parameters, functions)),
+ 	}
+ 	model.Root = &CompactScope{Node: tree.Root(), id: 1}
+ 	model.scopes = append(model.scopes, model.Root)
+--- a/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_references.go
++++ b/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_references.go
+@@ -41,7 +41,7 @@ func (m *CompactModel) Shadowed(symbol *CompactSymbol) *CompactSymbol {
+ 		return nil
+ 	}
+ 	for scope := symbol.Scope.Parent; scope != nil; scope = scope.Parent {
+-		candidates := scope.symbols[symbol.Name]
++		candidates := scope.lookup(symbol.Name)
+ 		if len(candidates) == 0 {
+ 			continue
+ 		}
+@@ -77,7 +77,7 @@ func (m *CompactModel) compactResolveInScope(node syntax.NodeID, allowed func(Sy
+ 	}
+ 	for scope := m.scopes[scopeID-1]; scope != nil; scope = scope.Parent {
+ 		var candidates []*CompactSymbol
+-		for _, candidate := range scope.symbols[name] {
++		for _, candidate := range scope.lookup(name) {
+ 			if allowed == nil || allowed(candidate.Kind) {
+ 				candidates = append(candidates, candidate)
+ 			}
+--- a/vendor/github.com/pawnkit/pawnlint/internal/source/walk/compact.go
++++ b/vendor/github.com/pawnkit/pawnlint/internal/source/walk/compact.go
+@@ -1,6 +1,7 @@
+ package walk
+ 
+ import (
++	"bytes"
+ 	"sort"
+ 
+ 	parser "github.com/pawnkit/pawn-parser"
+@@ -21,6 +22,12 @@ type CompactModel struct {
+ 	endinput   int
+ }
+ 
++// SameNodeStates reports whether both walks see the same syntax tree and
++// the same inactive and uncertain nodes. Their defines can still differ.
++func (m *CompactModel) SameNodeStates(other *CompactModel) bool {
++	return m != nil && other != nil && m.Tree == other.Tree && bytes.Equal(m.states, other.states)
++}
++
+ const (
+ 	compactUncertain uint8 = 1 << iota
+ 	compactInactive
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/compact_test.go
 @@ -0,0 +1,40 @@
@@ -899,3 +1646,298 @@
  		},
  	)
  	if err != nil {
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/modules_test.go
+@@ -0,0 +1,129 @@
++package editor_test
++
++import (
++	"fmt"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	"github.com/pawnkit/pawnlint/pkg/project"
++)
++
++func moduleProject(dir string, contexts, functions int) ([]project.Source, project.Options) {
++	var entry, header strings.Builder
++	for i := range contexts {
++		fmt.Fprintf(&entry, "#define MODULE_%d\n#include \"shared.inc\"\n", i)
++	}
++	entry.WriteString("main() {}\n")
++	for i := range functions {
++		fmt.Fprintf(&header, "stock Read%d(a, b, c) { return a + b + c; }\n", i)
++		fmt.Fprintf(&header, "stock Use%d() { return Read%d(1, 2, 3); }\n", i, i)
++	}
++	features := project.NewFeatures(project.FeatureReferences)
++	return []project.Source{{Path: filepath.Join(dir, "main.pwn"), Content: []byte(entry.String())}}, project.Options{
++		WorkingDir: dir, Features: &features, ReleaseIncludes: true,
++		IncludeSources: []project.Source{{Path: filepath.Join(dir, "shared.inc"), Content: []byte(header.String())}},
++	}
++}
++
++func TestReferencesStayInTheirIncludeContext(t *testing.T) {
++	sources, options := moduleProject(t.TempDir(), 3, 10)
++	for _, compact := range []bool{false, true} {
++		options.ReleaseIncludes = compact
++		model, err := project.Build(sources, options)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for i := range 10 {
++			declarations := model.Declarations[fmt.Sprintf("Read%d", i)]
++			if len(declarations) != 3 {
++				t.Fatalf("compact=%t: got %d declarations, want three", compact, len(declarations))
++			}
++			for _, declaration := range declarations {
++				refs := model.References(declaration)
++				if len(refs) != 1 || refs[0].File != declaration.File {
++					t.Fatalf("compact=%t: invalid references for %s in %p: %+v", compact, declaration.Name, declaration.File, refs)
++				}
++			}
++		}
++	}
++}
++
++func TestCompactIncludeScopesMatchFullModel(t *testing.T) {
++	sources, options := moduleProject(t.TempDir(), 1, 0)
++	options.IncludeSources[0].Content = []byte(`
++new outer;
++forward Sum(a, b);
++stock Sum(a, b) { new outer = a; return outer + b; }
++stock Many(a, b, c, d, e, f, g, h, i, j) { return a + i + j; }
++stock Duplicate() { new first, second, first; return second; }
++stock Use() { return Sum(outer, 1); }
++`)
++	compact, err := project.Build(sources, options)
++	if err != nil {
++		t.Fatal(err)
++	}
++	options.ReleaseIncludes = false
++	full, err := project.Build(sources, options)
++	if err != nil {
++		t.Fatal(err)
++	}
++	header := options.IncludeSources[0].Path
++	got := compact.File(header).CompactSemantic
++	want := full.File(header).Semantic
++	if len(got.Symbols) == 0 || len(got.Symbols) != len(want.Symbols) {
++		t.Fatalf("got %d symbols, want %d", len(got.Symbols), len(want.Symbols))
++	}
++	for i, symbol := range got.Symbols {
++		other := want.Symbols[i]
++		if symbol.Name != other.Name || symbol.Ambiguous != other.Ambiguous ||
++			len(got.References(symbol)) != len(want.References(other)) ||
++			(got.Shadowed(symbol) == nil) != (want.Shadowed(other) == nil) {
++			t.Fatalf("compact scope differs for symbol %d (%s)", i, symbol.Name)
++		}
++	}
++}
++
++func TestCompactFactsFollowIncludeVisibility(t *testing.T) {
++	sources, options := moduleProject(t.TempDir(), 3, 0)
++	options.DefinesComplete = true
++	options.IncludeSources[0].Content = []byte(`
++#if defined MODULE_2
++new enabled;
++#else
++new fallback;
++#endif
++`)
++	model, err := project.Build(sources, options)
++	if err != nil {
++		t.Fatal(err)
++	}
++	enabled := model.Declarations["enabled"]
++	fallback := model.Declarations["fallback"]
++	if len(enabled) != 1 || len(fallback) != 2 {
++		t.Fatalf("got %d enabled and %d fallback declarations", len(enabled), len(fallback))
++	}
++	a, b := fallback[0].File, fallback[1].File
++	if a.CompactSemantic == b.CompactSemantic || a.CompactSemantic.Root != b.CompactSemantic.Root {
++		t.Fatal("equal visibility should share scopes, with a separate model per include")
++	}
++	if a.CompactSemantic.Walk != a.CompactWalk || b.CompactSemantic.Walk != b.CompactWalk ||
++		slices.Contains(a.CompactSemantic.Walk.KnownDefinesAt(0), "MODULE_1") ==
++			slices.Contains(b.CompactSemantic.Walk.KnownDefinesAt(0), "MODULE_1") {
++		t.Fatal("shared facts lost the include's define context")
++	}
++	if enabled[0].File.CompactSemantic.Root == a.CompactSemantic.Root {
++		t.Fatal("different active branches must use separate scopes")
++	}
++}
++
++func BenchmarkIncludeContexts(b *testing.B) {
++	sources, options := moduleProject(b.TempDir(), 20, 200)
++	b.ReportAllocs()
++	for b.Loop() {
++		if _, err := project.Build(sources, options); err != nil {
++			b.Fatal(err)
++		}
++	}
++}
+--- a/vendor/github.com/pawnkit/pawnlint/pkg/project/declarations.go
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/project/declarations.go
+@@ -191,7 +191,7 @@ func projectStateVariantsCoexist(left, right Declaration) bool {
+ 	return true
+ }
+ 
+-func (m *Model) buildDeclarations() {
++func (m *Model) forEachDeclaration(visit func(Declaration)) {
+ 	for _, file := range m.Files {
+ 		if file.Semantic != nil {
+ 			for _, symbol := range file.Semantic.Symbols {
+@@ -202,7 +202,7 @@ func (m *Model) buildDeclarations() {
+ 					continue
+ 				}
+ 				declaration := Declaration{Name: symbol.Name, Kind: symbol.Kind, File: file, Node: symbol.Decl, Symbol: symbol, syntax: file.Syntax.PointerNode(symbol.Decl)}
+-				m.Declarations[symbol.Name] = append(m.Declarations[symbol.Name], declaration)
++				visit(declaration)
+ 			}
+ 			continue
+ 		}
+@@ -214,9 +214,28 @@ func (m *Model) buildDeclarations() {
+ 				continue
+ 			}
+ 			declaration := Declaration{Name: symbol.Name, Kind: symbol.Kind, File: file, syntax: file.Syntax.CompactNode(symbol.Decl), compactSymbol: symbol}
+-			m.Declarations[symbol.Name] = append(m.Declarations[symbol.Name], declaration)
++			visit(declaration)
+ 		}
+ 	}
++}
++
++func (m *Model) buildDeclarations() {
++	// A shared include may have a separate declaration in each define
++	// context. Size the buckets once instead of copying each growing slice.
++	counts := make(map[string]int)
++	total := 0
++	m.forEachDeclaration(func(d Declaration) {
++		counts[d.Name]++
++		total++
++	})
++	m.declarationsByID = make(map[declarationID]*Declaration, total)
++	m.Declarations = make(map[string][]Declaration, len(counts))
++	for name, count := range counts {
++		m.Declarations[name] = make([]Declaration, 0, count)
++	}
++	m.forEachDeclaration(func(d Declaration) {
++		m.Declarations[d.Name] = append(m.Declarations[d.Name], d)
++	})
+ 	for name := range m.Declarations {
+ 		sortDeclarations(m.Declarations[name])
+ 		for index := range m.Declarations[name] {
+@@ -227,19 +246,10 @@ func (m *Model) buildDeclarations() {
+ }
+ 
+ func (m *Model) buildReferences() {
+-	bySymbol := make(map[*semantic.Symbol]Declaration)
+-	byCompactSymbol := make(map[*semantic.CompactSymbol]Declaration)
+ 	ambiguousReferences := make(map[referenceID]struct{})
+ 	unitResolutions := make(map[unitResolutionKey]unitResolution)
+-	for _, declarations := range m.Declarations {
+-		for _, declaration := range declarations {
+-			if declaration.Symbol != nil {
+-				bySymbol[declaration.Symbol] = declaration
+-			} else if declaration.compactSymbol != nil {
+-				byCompactSymbol[declaration.compactSymbol] = declaration
+-			}
+-		}
+-	}
++	// The declaration index already distinguishes include contexts by
++	// sourceID, even when they share the same underlying syntax tree.
+ 	for _, file := range m.Files {
+ 		if file.Semantic != nil {
+ 			referenceCount := 0
+@@ -250,16 +260,18 @@ func (m *Model) buildReferences() {
+ 				m.resolved[file] = make(map[fileNodeID]declarationID, referenceCount)
+ 			}
+ 			for _, symbol := range file.Semantic.Symbols {
+-				declaration, exists := bySymbol[symbol]
+-				if !exists {
++				references := file.Semantic.References(symbol)
++				if len(references) == 0 {
+ 					continue
+ 				}
+-				references := file.Semantic.References(symbol)
+-				if len(references) > 0 {
+-					m.references[declarationKey(declaration)] = make([]Reference, 0, len(references))
++				key := declarationID{source: file.sourceID, pointer: symbol.Decl, compact: syntax.NoNode}
++				declaration := m.declarationsByID[key]
++				if declaration == nil || declaration.Symbol != symbol {
++					continue
+ 				}
++				m.references[key] = make([]Reference, 0, len(references))
+ 				for _, reference := range references {
+-					m.addReference(declaration, Reference{File: file, Node: reference.Node, Kind: reference.Kind}, ambiguousReferences)
++					m.addReference(*declaration, Reference{File: file, Node: reference.Node, Kind: reference.Kind}, ambiguousReferences)
+ 				}
+ 			}
+ 			continue
+@@ -272,16 +284,18 @@ func (m *Model) buildReferences() {
+ 			m.resolved[file] = make(map[fileNodeID]declarationID, referenceCount)
+ 		}
+ 		for _, symbol := range file.CompactSemantic.Symbols {
+-			declaration, exists := byCompactSymbol[symbol]
+-			if !exists {
++			references := file.CompactSemantic.References(symbol)
++			if len(references) == 0 {
+ 				continue
+ 			}
+-			references := file.CompactSemantic.References(symbol)
+-			if len(references) > 0 {
+-				m.references[declarationKey(declaration)] = make([]Reference, 0, len(references))
++			key := declarationID{source: file.sourceID, compact: symbol.Decl}
++			declaration := m.declarationsByID[key]
++			if declaration == nil || declaration.compactSymbol != symbol {
++				continue
+ 			}
++			m.references[key] = make([]Reference, 0, len(references))
+ 			for _, reference := range references {
+-				m.addReference(declaration, Reference{File: file, Kind: reference.Kind, compact: reference.Node}, ambiguousReferences)
++				m.addReference(*declaration, Reference{File: file, Kind: reference.Kind, compact: reference.Node}, ambiguousReferences)
+ 			}
+ 		}
+ 	}
+--- a/vendor/github.com/pawnkit/pawnlint/pkg/project/includes.go
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/project/includes.go
+@@ -218,12 +218,23 @@ func (m *Model) resolveFileIncludes(file *File) error {
+ 			}
+ 			m.options.ParseCache.putSemantic(file.canonical, file.sourceHash, file.defines.definesKey, file.complete, file.snapshotsKey, file.Semantic)
+ 		}
+-	} else if m.options.ObserveTiming == nil {
+-		file.CompactSemantic = semantic.BuildCompact(file.CompactParsed, file.CompactWalk)
+ 	} else {
+-		started := time.Now()
+-		file.CompactSemantic = semantic.BuildCompact(file.CompactParsed, file.CompactWalk)
+-		m.observe(TimingEvent{Stage: TimingSemantic, Duration: time.Since(started)})
++		physical := m.physical[file.canonical]
++		// Compact semantic facts are read-only after construction and depend
++		// only on syntax and node visibility. Keep each include's own walk
++		// for its defines, and never reuse facts across project builds.
++		if previous := physical.lastFacts; previous != nil && previous.Walk.SameNodeStates(file.CompactWalk) {
++			current := *previous
++			current.Walk = file.CompactWalk
++			file.CompactSemantic = &current
++		} else {
++			started := time.Now()
++			file.CompactSemantic = semantic.BuildCompact(file.CompactParsed, file.CompactWalk)
++			physical.lastFacts = file.CompactSemantic
++			if m.options.ObserveTiming != nil {
++				m.observe(TimingEvent{Stage: TimingSemantic, Duration: time.Since(started)})
++			}
++		}
+ 	}
+ 	if m.options.Features != nil && !m.options.Features.Has(FeatureRuntimeCalls) {
+ 		file.resolved = true
+--- a/vendor/github.com/pawnkit/pawnlint/pkg/project/model.go
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/project/model.go
+@@ -205,6 +205,7 @@ type physicalFile struct {
+ 	parsed      *parser.File
+ 	compact     *parser.CompactFile
+ 	compactTree *syntax.CompactTree
++	lastFacts   *semantic.CompactModel
+ 	lineTable   *sourceinfo.LineTable
+ 	syntaxIndex *walk.Index
+ }

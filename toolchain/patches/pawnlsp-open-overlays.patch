@@ -773,10 +773,10 @@ index 0000000..1d672f1
 +}
 diff --git a/lsp/idle.go b/lsp/idle.go
 new file mode 100644
-index 0000000..a16a73b
+index 0000000..210a3cf
 --- /dev/null
 +++ b/lsp/idle.go
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,75 @@
 +package lsp
 +
 +import (
@@ -784,6 +784,11 @@ index 0000000..a16a73b
 +
 +	"github.com/pawnkit/pawn-analysis/preprocess"
 +)
++
++// Bound the temporary lexer views separately from compact workspace results.
++func newAnalysisTokenCache() *preprocess.TokenCache {
++	return preprocess.NewBoundedTokenCache(128 << 10)
++}
 +
 +func (s *server) currentTokenCache() *preprocess.TokenCache {
 +	s.mu.Lock()
@@ -830,7 +835,7 @@ index 0000000..a16a73b
 +		s.idleTimer = nil
 +		// Include lexer arrays are useful across concurrent analyses and quick
 +		// edits. Completed entry snapshots use compact syntax independently.
-+		s.tokenCache = preprocess.NewTokenCache()
++		s.tokenCache = newAnalysisTokenCache()
 +		idle := s.onIdle
 +		s.mu.Unlock()
 +		idle()
@@ -1542,6 +1547,427 @@ index 0000000..c4f2621
 +		t.Fatalf("%.1f allocations per range", allocs)
 +	}
 +}
+diff --git a/lsp/navigation_cache.go b/lsp/navigation_cache.go
+new file mode 100644
+index 0000000..588b7a1
+--- /dev/null
++++ b/lsp/navigation_cache.go
+@@ -0,0 +1,195 @@
++package lsp
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"strings"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	projectinclude "github.com/pawnkit/pawn-project/include"
++	coresource "github.com/pawnkit/pawnkit-core/source"
++)
++
++// Keep only the last complete pass. Results own the source text already;
++// dependency metadata has a separate budget and never holds include contents.
++type navigationCache map[coresource.URI]*navigationProgram
++
++type navigationProgram struct {
++	result       *analysis.Result
++	dependencies []navigationDependency
++	cost         int
++}
++
++type includedSource struct {
++	content []byte
++	uri     string
++	found   bool
++}
++
++// This resolver lives for a single sequential preprocessing pass. The project
++// resolver searches the same ordered roots for a simple angle include from
++// any file. Keep its bytes once, even when hundreds of modules include it.
++// Quoted, relative and custom resolver lookups remain caller-specific.
++type passResolver struct {
++	workspaceOverlayResolver
++	headers   map[string]includedSource
++	remaining int
++}
++
++func newPassResolver(includes preprocess.IncludeResolver, open map[string][]byte) *passResolver {
++	r := &passResolver{workspaceOverlayResolver: workspaceOverlayResolver{base: includes, open: open}}
++	project, _ := includes.(projectIncludeResolver)
++	if _, ok := project.resolver.(*projectinclude.Resolver); ok {
++		r.headers = make(map[string]includedSource)
++		r.remaining = workspaceByteLimit
++	}
++	return r
++}
++
++func (r *passResolver) sharedHeader(path string, angle bool) bool {
++	return r.headers != nil && angle && !strings.ContainsAny(path, "/\\")
++}
++
++func (r *passResolver) Resolve(from, path string, angle bool) ([]byte, string, bool) {
++	if !r.sharedHeader(path, angle) {
++		return r.workspaceOverlayResolver.Resolve(from, path, angle)
++	}
++	if header, ok := r.headers[path]; ok {
++		return header.content, header.uri, header.found
++	}
++	content, uri, found := r.workspaceOverlayResolver.Resolve(from, path, angle)
++	if size := len(content) + len(uri) + len(path) + 64; size <= r.remaining {
++		r.headers[path] = includedSource{content, uri, found}
++		r.remaining -= size
++	}
++	return content, uri, found
++}
++
++type navigationRequest struct {
++	from, path string
++	angle      bool
++}
++
++type navigationTarget struct {
++	uri    string
++	digest [sha256.Size]byte
++	found  bool
++}
++
++type navigationDependency struct {
++	request navigationRequest
++	target  navigationTarget
++}
++
++type navigationPass struct {
++	resolver  *passResolver
++	checked   map[navigationRequest]navigationTarget
++	next      navigationCache
++	remaining int
++}
++
++func newNavigationPass(includes preprocess.IncludeResolver, open map[string][]byte) *navigationPass {
++	return &navigationPass{
++		resolver:  newPassResolver(includes, open),
++		checked:   make(map[navigationRequest]navigationTarget),
++		next:      make(navigationCache),
++		remaining: 4 << 20,
++	}
++}
++
++func (p *navigationPass) index(ctx context.Context, uri coresource.URI, text []byte, tokens *preprocess.TokenCache, previous *navigationProgram) (*analysis.Result, error) {
++	program := previous
++	if previous == nil || !bytes.Equal(analysisSource(previous.result), text) || !p.unchanged(ctx, previous) {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		program = &navigationProgram{}
++		result, err := analysis.IndexSourceContext(ctx, text, analysis.Options{
++			URI: uri, Includes: navigationRecorder{pass: p, program: program},
++			TokenCache: tokens, MaxOutputTokens: analysisOutputTokenLimit,
++		})
++		if err != nil {
++			return nil, err
++		}
++		program.result = result
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	if program.cost <= p.remaining {
++		p.next[uri] = program
++		p.remaining -= program.cost
++	}
++	return program.result, nil
++}
++
++// Replay every active lookup, even failed #tryincludes. Files can appear,
++// disappear, be shadowed by a new search root, or have an unsaved overlay.
++func (p *navigationPass) unchanged(ctx context.Context, program *navigationProgram) bool {
++	for _, dependency := range program.dependencies {
++		if ctx.Err() != nil {
++			return false
++		}
++		req := dependency.request
++		key := req
++		if p.resolver.sharedHeader(req.path, req.angle) {
++			key.from = ""
++		}
++		target, ok := p.checked[key]
++		if !ok {
++			content, uri, found := p.resolver.Resolve(req.from, req.path, req.angle)
++			target = navigationTarget{uri, sha256.Sum256(content), found}
++			p.checked[key] = target
++		}
++		if target != dependency.target {
++			return false
++		}
++	}
++	return true
++}
++
++type navigationRecorder struct {
++	pass    *navigationPass
++	program *navigationProgram
++}
++
++func (r navigationRecorder) Resolve(from, path string, angle bool) ([]byte, string, bool) {
++	content, uri, found := r.pass.resolver.Resolve(from, path, angle)
++	if r.program.cost <= r.pass.remaining {
++		// Charge for both the strings and the dependency record. Over-budget
++		// programs still contribute navigation but are always rebuilt.
++		r.program.cost += 128 + len(from) + len(path) + len(uri)
++		if r.program.cost <= r.pass.remaining {
++			r.program.dependencies = append(r.program.dependencies, navigationDependency{
++				request: navigationRequest{from, path, angle},
++				target:  navigationTarget{uri, sha256.Sum256(content), found},
++			})
++		}
++	}
++	return content, uri, found
++}
++
++// An edit to a separate program does not invalidate the project entry.
++// The entry already keeps its resolved source bytes, so validate its complete
++// include graph directly without retaining another dependency table.
++func entryUnchanged(ctx context.Context, previous *analysis.Result, entry string, text []byte, resolver preprocess.IncludeResolver) bool {
++	if previous == nil || previous.Preprocess == nil || ctx.Err() != nil {
++		return false
++	}
++	pre := previous.Preprocess
++	if pre.Truncated || len(pre.Files) == 0 || pre.Files[0].URI != coresource.FileURI(entry).String() || !bytes.Equal(pre.Source, text) {
++		return false
++	}
++	for _, inc := range pre.Includes {
++		if ctx.Err() != nil {
++			return false
++		}
++		data, uri, found := resolver.Resolve(pre.Files[inc.File].URI, inc.Path, inc.Angle)
++		if found != inc.Resolved || (found && (!inc.HasChildFile || uri != inc.ResolvedURI || !bytes.Equal(data, pre.Files[inc.ChildFile].Content))) {
++			return false
++		}
++	}
++	return ctx.Err() == nil
++}
+diff --git a/lsp/navigation_cache_test.go b/lsp/navigation_cache_test.go
+new file mode 100644
+index 0000000..beb5b28
+--- /dev/null
++++ b/lsp/navigation_cache_test.go
+@@ -0,0 +1,214 @@
++package lsp
++
++import (
++	"context"
++	"errors"
++	"io"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"github.com/pawnkit/pawn-project/fsx"
++	projectinclude "github.com/pawnkit/pawn-project/include"
++	coresource "github.com/pawnkit/pawnkit-core/source"
++)
++
++func writeNavigationSource(t *testing.T, path, text string) {
++	t.Helper()
++	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestNavigationReuseAcrossRapidEdits(t *testing.T) {
++	root := t.TempDir()
++	entry := filepath.Join(root, "main.pwn")
++	doc := &document{Root: root, Path: entry, Entry: entry, URI: coresource.FileURI(entry).String(), Text: []byte("main() {}\n")}
++	s := &server{out: io.Discard, documents: map[string]*document{doc.URI: doc}}
++	for _, name := range []string{"same.pwn", "changed.pwn", "deleted.pwn", "opened.pwn"} {
++		writeNavigationSource(t, filepath.Join(root, name), "stock Old() {}\n")
++	}
++	s.startWorkspaceIndex(doc)
++	s.workers.Wait()
++	first := s.workspaces[root]
++	if first.err != nil || len(first.files) != 4 {
++		t.Fatalf("initial index: %d files, error %v", len(first.files), first.err)
++	}
++	path := filepath.Join(root, "opened.pwn")
++	opened := &document{Root: root, Path: path, URI: coresource.FileURI(path).String(), Text: []byte("stock Unsaved() {}\n")}
++	s.documents[opened.URI] = opened
++	if err := os.Remove(filepath.Join(root, "deleted.pwn")); err != nil {
++		t.Fatal(err)
++	}
++	writeNavigationSource(t, filepath.Join(root, "changed.pwn"), "stock New() {}\n")
++	writeNavigationSource(t, filepath.Join(root, "added.pwn"), "stock Added() {}\n")
++	for _, text := range []string{"main() {return 1;}\n", "main() {return 2;}\n"} {
++		next := &document{Root: root, Path: entry, Entry: entry, URI: doc.URI, Text: []byte(text)}
++		s.mu.Lock()
++		s.documents[doc.URI] = next
++		s.mu.Unlock()
++		s.restartWorkspaceIndex(next)
++	}
++	s.workers.Wait()
++	last := s.workspaces[root]
++	if last.err != nil || len(last.files) != 3 || len(last.navigation) != 3 {
++		t.Fatalf("updated index: %d files, %d cached, error %v", len(last.files), len(last.navigation), last.err)
++	}
++	uri := func(name string) coresource.URI { return coresource.FileURI(filepath.Join(root, name)) }
++	if last.files[uri("same.pwn")] != first.files[uri("same.pwn")] ||
++		last.files[uri("added.pwn")] == nil ||
++		string(analysisSource(last.files[uri("changed.pwn")])) != "stock New() {}\n" {
++		t.Fatal("expected only the unchanged program to be reused")
++	}
++}
++
++func TestNavigationRevalidatesResolvedIncludes(t *testing.T) {
++	root := t.TempDir()
++	other := t.TempDir()
++	fsys := fsx.OS{}
++	resolver := projectIncludeResolver{resolver: projectinclude.New(fsys, []string{root}), fsys: fsys}
++	uri := coresource.FileURI(filepath.Join(root, "other.pwn"))
++	text := []byte("#include <common>\nstock Example() {}\n")
++	common := "#tryinclude \"optional.inc\"\n"
++	writeNavigationSource(t, filepath.Join(root, "common.inc"), common)
++	writeNavigationSource(t, filepath.Join(other, "common.inc"), common)
++	optional := filepath.Join(root, "optional.inc")
++	open := make(map[string][]byte)
++	var previous *navigationProgram
++	check := func(reuse bool) {
++		t.Helper()
++		pass := newNavigationPass(resolver, open)
++		result, err := pass.index(t.Context(), uri, text, nil, previous)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if reused := previous != nil && previous.result == result; reused != reuse {
++			t.Fatalf("reused = %v, want %v", reused, reuse)
++		}
++		previous = pass.next[uri]
++		if previous == nil || len(previous.dependencies) != 2 {
++			t.Fatal("expected the direct and nested include lookups")
++		}
++	}
++	check(false)
++	check(true)
++	writeNavigationSource(t, optional, "#define VALUE 1\n")
++	check(false)
++	check(true)
++	writeNavigationSource(t, optional, "#define VALUE 2\n")
++	check(false)
++	open[workspacePathKey(optional)] = []byte("#define VALUE 3\n")
++	check(false)
++	check(true)
++	delete(open, workspacePathKey(optional))
++	check(false)
++	if err := os.Remove(optional); err != nil {
++		t.Fatal(err)
++	}
++	check(false)
++	resolver.resolver = projectinclude.New(fsys, []string{other, root})
++	check(false) // Identical bytes, different search root.
++	check(true)
++
++	canceled, cancel := context.WithCancel(t.Context())
++	cancel()
++	pass := newNavigationPass(resolver, nil)
++	if _, err := pass.index(canceled, uri, text, nil, previous); !errors.Is(err, context.Canceled) || len(pass.next) != 0 {
++		t.Fatalf("canceled pass published a result: %v", err)
++	}
++	pass.remaining = 1
++	if result, err := pass.index(t.Context(), uri, text, nil, nil); err != nil || result == nil || len(pass.next) != 0 {
++		t.Fatalf("over-budget dependencies must disable reuse only: %v", err)
++	}
++}
++
++type countingReads struct {
++	fsx.OS
++	calls int
++}
++
++func (fs *countingReads) ReadFile(path string) ([]byte, error) {
++	fs.calls++
++	return fs.OS.ReadFile(path)
++}
++
++func TestHeaderReadsAreScopedToOnePass(t *testing.T) {
++	root := t.TempDir()
++	first, second := filepath.Join(root, "first"), filepath.Join(root, "second")
++	for _, dir := range []string{first, second} {
++		if err := os.Mkdir(dir, 0700); err != nil {
++			t.Fatal(err)
++		}
++		writeNavigationSource(t, filepath.Join(dir, "local.inc"), filepath.Base(dir))
++	}
++	shared := filepath.Join(root, "shared.inc")
++	writeNavigationSource(t, shared, "one")
++	fs := &countingReads{}
++	project := projectIncludeResolver{resolver: projectinclude.New(fs, []string{root}), fsys: fs}
++	pass := newPassResolver(project, nil)
++	from := func(dir string) string { return coresource.FileURI(filepath.Join(dir, "main.pwn")).String() }
++	check := func(dir, path string, angle bool, want string) {
++		t.Helper()
++		data, _, found := pass.Resolve(from(dir), path, angle)
++		if !found || string(data) != want {
++			t.Fatalf("%s from %s: %q, want %q", path, dir, data, want)
++		}
++	}
++	check(first, "shared", true, "one")
++	check(second, "shared", true, "one")
++	if fs.calls != 1 {
++		t.Fatalf("shared header read %d times", fs.calls)
++	}
++	check(first, "local", false, "first")
++	check(second, "local", false, "second")
++	check(first, "./local", true, "first")
++	check(second, "./local", true, "second")
++	writeNavigationSource(t, shared, "two")
++	pass = newPassResolver(project, nil)
++	check(second, "shared", true, "two")
++	pass = newPassResolver(project, map[string][]byte{workspacePathKey(shared): []byte("overlay")})
++	check(first, "shared", true, "overlay")
++	check(second, "shared", true, "overlay")
++}
++
++func TestEntryReuseChecksTransitiveInputs(t *testing.T) {
++	root := t.TempDir()
++	entry := filepath.Join(root, "main.pwn")
++	header := filepath.Join(root, "shared.inc")
++	optional := filepath.Join(root, "optional.inc")
++	writeNavigationSource(t, entry, "#include <shared>\nmain() { return VALUE; }\n")
++	writeNavigationSource(t, header, "#tryinclude <optional>\n#define VALUE 1\n")
++	writeNavigationSource(t, filepath.Join(root, "pawn.json"), "{\"entry\":\"main.pwn\"}\n")
++	includes, _, projectRoot, entry := loadProjectContext(entry)
++	open := map[string][]byte{}
++	graph, err := analyzeWorkspaceEntry(t.Context(), projectRoot, entry, open, includes, nil, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	check := func(reuse bool) {
++		t.Helper()
++		next, err := analyzeWorkspaceEntry(t.Context(), projectRoot, entry, open, includes, nil, nil, graph, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if (next == graph) != reuse {
++			t.Fatalf("expected entry reuse = %v", reuse)
++		}
++		graph = next
++	}
++	open[workspacePathKey(filepath.Join(root, "other.pwn"))] = []byte("main() {}")
++	check(true)
++	writeNavigationSource(t, optional, "#define FLAG 1\n")
++	check(false)
++	check(true)
++	open[workspacePathKey(optional)] = []byte("#define FLAG 2\n")
++	check(false)
++	check(true)
++	delete(open, workspacePathKey(optional))
++	check(false)
++	writeNavigationSource(t, header, "#define VALUE 2\n")
++	check(false)
++	check(true)
++	open[workspacePathKey(entry)] = []byte("main() {}\n")
++	check(false)
++}
 diff --git a/lsp/open_overlays.go b/lsp/open_overlays.go
 new file mode 100644
 index 0000000..96cc8a6
@@ -1822,7 +2248,7 @@ index 0e2aae6..9b1aa00 100644
  				continue
  			}
 diff --git a/lsp/server.go b/lsp/server.go
-index 91bf675..596c252 100644
+index 91bf675..250ee27 100644
 --- a/lsp/server.go
 +++ b/lsp/server.go
 @@ -79,34 +79,40 @@ type publishQueue struct {
@@ -1904,8 +2330,9 @@ index 91bf675..596c252 100644
  		in: bufio.NewReader(in), out: out, documents: make(map[string]*document),
  		names: apiNameResolver{index: apiIndex}, snapshot: query.New(), rules: lintrules.Default(),
 -		workspaces: make(map[string]*workspaceIndex), parseCache: lintproject.NewParseCache(),
+-		tokenCache:      preprocess.NewTokenCache(),
 +		workspaces:      make(map[string]*workspaceIndex),
- 		tokenCache:      preprocess.NewTokenCache(),
++		tokenCache:      newAnalysisTokenCache(),
  		analysisTrace:   opts.AnalysisTrace,
 +		onIdle:          opts.OnIdle,
  		requestCancels:  make(map[string]context.CancelFunc),
@@ -2069,9 +2496,12 @@ index 91bf675..596c252 100644
  	case "textDocument/formatting":
  		return false, s.formatting(request.ID, request.Params)
  	case "textDocument/rangeFormatting":
-@@ -663,6 +736,7 @@ func (s *server) didOpen(raw json.RawMessage) error {
+@@ -661,8 +734,9 @@ func (s *server) didOpen(raw json.RawMessage) error {
+ 	s.mu.Lock()
+ 	s.documents[doc.URI] = doc
  	s.mu.Unlock()
- 	s.refreshWorkspaceIndex(doc)
+-	s.refreshWorkspaceIndex(doc)
++	s.replaceWorkspaceIndex(doc, 0)
  	s.schedulePublish(doc, s.snapshot)
 +	s.refreshOpenDependents(doc)
  	return nil
@@ -2101,7 +2531,7 @@ index 91bf675..596c252 100644
  		delete(s.workspaces, doc.Root)
  	}
 +	if len(s.documents) == 0 {
-+		s.tokenCache = preprocess.NewTokenCache()
++		s.tokenCache = newAnalysisTokenCache()
 +	}
 +	s.scheduleIdleLocked()
  	s.mu.Unlock()
@@ -2135,7 +2565,7 @@ index 91bf675..596c252 100644
  		}
  	}
  	s.projectRevision++
-+	s.tokenCache = preprocess.NewTokenCache()
++	s.tokenCache = newAnalysisTokenCache()
 +	s.resetSnapshotLocked()
 +	s.interactive = nil
 +	s.completedDiagnostics = nil
@@ -2480,7 +2910,7 @@ index 6a1296c..c97a8c6 100644
  		for _, occurrence := range occurrences {
  			if occurrence.declaration {
 diff --git a/lsp/workspace.go b/lsp/workspace.go
-index f834c01..7886d51 100644
+index f834c01..bdb1c17 100644
 --- a/lsp/workspace.go
 +++ b/lsp/workspace.go
 @@ -2,6 +2,7 @@ package lsp
@@ -2491,8 +2921,50 @@ index f834c01..7886d51 100644
  	"encoding/json"
  	"fmt"
  	"os"
-@@ -80,15 +81,22 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
- 		previous: previous,
+@@ -28,9 +29,11 @@ const (
+ type workspaceIndex struct {
+ 	root             string
+ 	entry            string
++	names            sema.Resolver
+ 	ready            chan struct{}
+ 	diagnosticsReady chan struct{}
+ 	files            map[coresource.URI]*analysis.Result
++	navigation       navigationCache
+ 	graph            *analysis.Result
+ 	previous         *analysis.Result
+ 	diagnosticErr    error
+@@ -46,23 +49,10 @@ type workspaceOccurrence struct {
+ }
+ 
+ func (s *server) startWorkspaceIndex(doc *document) {
+-	s.startWorkspaceIndexAfter(doc, 0, nil)
++	s.startWorkspaceIndexAfter(doc, 0, nil, nil)
+ }
+ 
+-func (s *server) refreshWorkspaceIndex(doc *document) {
+-	if doc == nil || doc.Root == "" {
+-		return
+-	}
+-	s.mu.Lock()
+-	if current := s.workspaces[doc.Root]; current != nil && current.cancel != nil {
+-		current.cancel()
+-	}
+-	delete(s.workspaces, doc.Root)
+-	s.mu.Unlock()
+-	s.startWorkspaceIndex(doc)
+-}
+-
+-func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, previous *analysis.Result) {
++func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, previous *analysis.Result, navigation navigationCache) {
+ 	if doc == nil || doc.Root == "" {
+ 		return
+ 	}
+@@ -77,19 +67,27 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	index := &workspaceIndex{
+ 		root: doc.Root, entry: doc.Entry, ready: make(chan struct{}), diagnosticsReady: make(chan struct{}), cancel: cancel,
+-		previous: previous,
++		previous: previous, navigation: navigation, names: doc.Names,
  	}
  	s.workspaces[doc.Root] = index
 +	s.interactiveRevision++
@@ -2514,13 +2986,17 @@ index f834c01..7886d51 100644
 -	s.workers.Go(func() {
 +	s.runAnalysis(func() {
  		defer cancel()
++		var completed navigationCache
  		diagnosticsClosed := false
  		closeDiagnostics := func() {
-@@ -100,6 +108,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 			if !diagnosticsClosed {
+@@ -99,7 +97,13 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 		}
  		defer func() {
  			closeDiagnostics()
- 			close(index.ready)
 +			s.mu.Lock()
++			index.navigation = completed
+ 			close(index.ready)
 +			if s.workspaces[doc.Root] == index {
 +				s.interactiveRevision++
 +			}
@@ -2528,7 +3004,7 @@ index f834c01..7886d51 100644
  		}()
  		if delay > 0 {
  			timer := time.NewTimer(delay)
-@@ -114,10 +127,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+@@ -114,10 +118,11 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
  		}
  		if doc.Entry != "" {
  			graph, diagnosticErr := analyzeWorkspaceEntry(
@@ -2541,31 +3017,61 @@ index f834c01..7886d51 100644
  			index.diagnosticErr = diagnosticErr
  			s.mu.Unlock()
  			closeDiagnostics()
-@@ -132,12 +146,12 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+@@ -131,13 +136,13 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ 			if current {
  				s.requestDiagnosticRefresh()
  			}
- 			index.files, index.err = analyzeWorkspaceFiles(
+-			index.files, index.err = analyzeWorkspaceFiles(
 -				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, s.tokenCache,
-+				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, tokenCache,
++			index.files, completed, index.err = analyzeWorkspaceFiles(
++				ctx, doc.Root, doc.Entry, open, doc.Includes, doc.Names, tokenCache, navigation,
  			)
  			return
  		}
- 		index.files, index.err = analyzeWorkspaceFiles(
+-		index.files, index.err = analyzeWorkspaceFiles(
 -			ctx, doc.Root, "", open, doc.Includes, doc.Names, s.tokenCache,
-+			ctx, doc.Root, "", open, doc.Includes, doc.Names, tokenCache,
++		index.files, _, index.err = analyzeWorkspaceFiles(
++			ctx, doc.Root, "", open, doc.Includes, doc.Names, tokenCache, nil,
  		)
  		index.diagnosticErr = index.err
  		closeDiagnostics()
-@@ -159,7 +173,7 @@ func (s *server) restartWorkspaceIndex(doc *document) {
+@@ -148,18 +153,33 @@ func (s *server) startWorkspaceIndexAfter(doc *document, delay time.Duration, pr
+ }
+ 
+ func (s *server) restartWorkspaceIndex(doc *document) {
++	s.replaceWorkspaceIndex(doc, documentPublishDebounce)
++}
++
++func (s *server) replaceWorkspaceIndex(doc *document, delay time.Duration) {
+ 	if doc == nil || doc.Root == "" {
+ 		return
+ 	}
+ 	s.mu.Lock()
+ 	var previous *analysis.Result
++	var navigation navigationCache
+ 	if current := s.workspaces[doc.Root]; current != nil && current.cancel != nil {
+ 		current.cancel()
+-		previous = reusableWorkspaceGraph(current)
++		if doc.Entry != "" && current.entry == doc.Entry {
++			// The built-in name resolver is immutable for one API/profile.
++			// Never reuse a graph across name resolver changes.
++			oldAPI, oldOK := current.names.(apiNameResolver)
++			api, ok := doc.Names.(apiNameResolver)
++			if (doc.Names == nil && current.names == nil) || (ok && oldOK && api == oldAPI) {
++				previous = reusableWorkspaceGraph(current)
++			}
++			// Even a canceled debounce carries the last complete generation.
++			navigation = current.navigation
++		}
  	}
  	delete(s.workspaces, doc.Root)
  	s.mu.Unlock()
 -	s.startWorkspaceIndexAfter(doc, 150*time.Millisecond, previous)
-+	s.startWorkspaceIndexAfter(doc, documentPublishDebounce, previous)
++	s.startWorkspaceIndexAfter(doc, delay, previous, navigation)
  }
  
  func reusableWorkspaceGraph(index *workspaceIndex) *analysis.Result {
-@@ -184,7 +198,7 @@ func buildWorkspaceIndex(
+@@ -184,12 +204,12 @@ func buildWorkspaceIndex(
  	var graph *analysis.Result
  	var err error
  	if entry != "" {
@@ -2574,15 +3080,39 @@ index f834c01..7886d51 100644
  		if err != nil {
  			return nil, nil, err
  		}
-@@ -218,6 +232,7 @@ func analyzeWorkspaceFiles(
+ 	}
+-	files, err := analyzeWorkspaceFiles(ctx, root, entry, open, includes, names, tokenCache)
++	files, _, err := analyzeWorkspaceFiles(ctx, root, entry, open, includes, names, tokenCache, nil)
+ 	return files, graph, err
+ }
+ 
+@@ -201,10 +221,11 @@ func analyzeWorkspaceFiles(
+ 	includes preprocess.IncludeResolver,
+ 	names sema.Resolver,
+ 	tokenCache *preprocess.TokenCache,
+-) (map[coresource.URI]*analysis.Result, error) {
++	previous navigationCache,
++) (map[coresource.URI]*analysis.Result, navigationCache, error) {
+ 	paths, err := workspaceSourceFiles(root)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	selected := paths[:0]
+ 	for _, path := range paths {
+@@ -218,25 +239,46 @@ func analyzeWorkspaceFiles(
  	paths = selected
  	sort.Strings(paths)
  	snapshot := query.New()
 +	navigation := make(map[coresource.URI]*analysis.Result, len(paths))
++	pass := newNavigationPass(includes, open)
  	for _, path := range paths {
  		if err := ctx.Err(); err != nil {
- 			return nil, err
-@@ -227,7 +242,23 @@ func analyzeWorkspaceFiles(
+-			return nil, err
++			return nil, nil, err
+ 		}
+ 		text, err := os.ReadFile(path) //nolint:gosec // Paths come from the bounded workspace scan.
+ 		if err != nil {
  			continue
  		}
  		uri := coresource.FileURI(path)
@@ -2591,11 +3121,9 @@ index f834c01..7886d51 100644
 +			// The entry supplies project diagnostics. Other programs contribute
 +			// their own symbols and references only. Index one at a time so their
 +			// include trees never accumulate in a workspace snapshot.
-+			result, err := analysis.IndexSourceContext(ctx, text, analysis.Options{
-+				URI: uri, Includes: includes, TokenCache: tokenCache, MaxOutputTokens: analysisOutputTokenLimit,
-+			})
++			result, err := pass.index(ctx, uri, text, tokenCache, previous[uri])
 +			if err != nil {
-+				return nil, err
++				return nil, nil, err
 +			}
 +			navigation[uri] = result
 +			continue
@@ -2603,23 +3131,27 @@ index f834c01..7886d51 100644
 +		snapshot, _ = snapshot.UpdateOwned(query.Document{URI: uri, Text: text, Version: 1})
 +	}
 +	if entry != "" {
-+		return navigation, nil
++		return navigation, pass.next, nil
  	}
  	workspace, err := snapshot.AnalyzeWorkspace(ctx, analysis.Options{
  		Includes: includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
-@@ -236,6 +267,11 @@ func analyzeWorkspaceFiles(
+ 		TokenCache: tokenCache, SkipSemantics: true,
+ 	})
  	if err != nil {
- 		return nil, err
- 	}
+-		return nil, err
++		return nil, nil, err
++	}
 +	// Manifest-free projects also need cross-file diagnostic resolution.
 +	// Keep its results, then release the intermediate expansion buffers.
 +	for uri, file := range workspace.Files {
 +		workspace.Files[uri] = file.WithoutExpandedSyntax()
-+	}
- 	return workspace.Files, nil
+ 	}
+-	return workspace.Files, nil
++	return workspace.Files, nil, nil
  }
  
-@@ -248,6 +284,7 @@ func analyzeWorkspaceEntry(
+ func analyzeWorkspaceEntry(
+@@ -248,6 +290,7 @@ func analyzeWorkspaceEntry(
  	names sema.Resolver,
  	tokenCache *preprocess.TokenCache,
  	previous *analysis.Result,
@@ -2627,17 +3159,23 @@ index f834c01..7886d51 100644
  ) (*analysis.Result, error) {
  	text, ok := open[workspacePathKey(entry)]
  	var err error
-@@ -257,11 +294,17 @@ func analyzeWorkspaceEntry(
+@@ -257,11 +300,22 @@ func analyzeWorkspaceEntry(
  			return nil, err
  		}
  	}
 -	return analysis.AnalyzeContext(ctx, text, analysis.Options{
+-		URI: coresource.FileURI(entry), Includes: workspaceOverlayResolver{base: includes, open: open}, Names: names, RetainExpanded: true,
+-		Revision: root, MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
+-		ReuseCompatibleExpansion: true, CollectFunctionFacts: true,
++	resolver := newPassResolver(includes, open)
++	if entryUnchanged(ctx, previous, entry, text, resolver) {
++		return previous, nil
++	}
 +	// pawn-analysis 0.30.3 can retain stale argument diagnostics when reusing
 +	// compatible expansions. Keep declaration caches but rebuild changed code.
 +	graph, err := analysis.AnalyzeContext(ctx, text, analysis.Options{
- 		URI: coresource.FileURI(entry), Includes: workspaceOverlayResolver{base: includes, open: open}, Names: names, RetainExpanded: true,
--		Revision: root, MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
--		ReuseCompatibleExpansion: true, CollectFunctionFacts: true,
++		DiscardIncludeTokens: true,
++		URI:                  coresource.FileURI(entry), Includes: resolver, Names: names, RetainExpanded: true,
 +		Revision: workspaceAnalysisRevision(root, entry, open), MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
 +		ReuseCompatibleExpansion: false, CollectFunctionFacts: true, Trace: trace,
  	})
@@ -2648,7 +3186,7 @@ index f834c01..7886d51 100644
  }
  
  type workspaceOverlayResolver struct {
-@@ -309,35 +352,42 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -309,35 +363,42 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  	queryText := strings.ToLower(params.Query)
  	items := make([]map[string]any, 0)
  	seen := make(map[string]bool)
@@ -2714,7 +3252,7 @@ index f834c01..7886d51 100644
  		}
  	}
  	sort.Slice(items, func(i, j int) bool {
-@@ -349,9 +399,13 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -349,9 +410,13 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  }
  
  func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
@@ -2729,7 +3267,7 @@ index f834c01..7886d51 100644
  		if result == nil || result.Symbols == nil || result.Preprocess == nil {
  			continue
  		}
-@@ -432,7 +486,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
+@@ -432,7 +497,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
  			indexes[label] = index
  		}
  	}
@@ -2738,7 +3276,7 @@ index f834c01..7886d51 100644
  		if result == nil || result.Symbols == nil {
  			continue
  		}
-@@ -519,3 +573,22 @@ func skipWorkspaceDirectory(name string) bool {
+@@ -519,3 +584,22 @@ func skipWorkspaceDirectory(name string) bool {
  func workspaceSourceExtension(extension string) bool {
  	return strings.EqualFold(extension, ".pwn") || strings.EqualFold(extension, ".inc")
  }

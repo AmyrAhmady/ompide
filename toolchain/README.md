@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.14`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.15`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -121,6 +121,21 @@ executable drops temporary lexer caches and returns unused heap pages to the OS
 for large workloads. Completion and signature results remain available. The
 executable defaults to a Go GC percentage of 50 and respects an explicit
 `GOGC` setting.
+
+Version `.15` keeps one generation of navigation indexes for unopened Pawn
+programs in projects with an entry file. On each pass it checks the current
+file list, source bytes and include resolutions, including nested and missing
+includes. Changes to the resolved path, content or an unsaved include buffer
+invalidate the affected index. If the dependency records exceed their 4 MiB
+budget, the remaining programs are indexed normally without caching them.
+Editing a separate program can reuse the entry analysis when all its inputs
+still match. Editing the entry itself still runs preprocessing and linting.
+
+Repeated angle includes share source bytes within a pass. The lexer cache
+keeps only repeated inputs within a fixed token budget, and expansion uses
+compact blocks until the final token count is known. The linter can reuse
+semantic facts for the same include with identical active branches while
+keeping each include's defines and references separate.
 
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
 checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,
