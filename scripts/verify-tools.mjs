@@ -384,21 +384,38 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
     evidence.checks.push(
       "Macro-tagged native signatures accept valid arguments, report the correct count for invalid calls, and clear the diagnostic after correction."
     );
+    assert.ok(
+      diagnostics.items.every(
+        (item) => !item.message.includes("argument 2 to ApplyStyle")
+      ),
+      JSON.stringify(diagnostics)
+    );
+    // The valid STYLE alias should be clean. Deliberately pass a different
+    // tag so we can wait for a real lint finding before checking the alias.
+    source = source.replace(
+      "ApplyStyle(Text:0, STYLE:2)",
+      "ApplyStyle(Text:0, Other:2)"
+    );
     source += "\r\nstock original() { return 1; }\r\nLink:alias->original;\r\n";
     notify("textDocument/didChange", {
       textDocument: { uri, version: ++version },
       contentChanges: [{ text: source }],
     });
     const lintDeadline = Date.now() + 5000;
+    const expectedLint = (item) =>
+      item.source === "pawnlint" &&
+      item.code === "argument-tag-mismatch" &&
+      item.message.includes("argument 2 to ApplyStyle") &&
+      item.message.includes("Other");
     do {
       diagnostics = await request("textDocument/diagnostic", {
         textDocument: { uri },
       });
-      if (diagnostics.items.some((item) => item.source === "pawnlint")) break;
+      if (diagnostics.items.some(expectedLint)) break;
       await new Promise((resolve) => setTimeout(resolve, 50));
     } while (Date.now() < lintDeadline);
     assert.ok(
-      diagnostics.items.some((item) => item.source === "pawnlint"),
+      diagnostics.items.some(expectedLint),
       JSON.stringify(diagnostics)
     );
     assert.ok(

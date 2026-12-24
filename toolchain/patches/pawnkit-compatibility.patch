@@ -487,6 +487,58 @@
  		})
  	}
  	if reusedPreprocess {
+@@ -802,6 +805,10 @@ func CompleteContext(ctx context.Context, prepared *Result, opts Options) (*Resu
+ 	}
+ 	stage = beginStage(opts.Trace, StageSemanticTags)
+ 	resolver.declarationTags = expandedDeclarationTags(ctx, prepared)
++	resolver.tagAliases = expandedTagAliases(ctx, prepared.Preprocess)
++	if prepared.ExpandedSymbols != nil {
++		resolver.assignments = prepared.ExpandedSymbols.OperatorOverloads("operator=")
++	}
+ 	tagDiagnostics, tagCache, reusedTags, err := sema.CheckTagsCachedIndexedContext(
+ 		ctx,
+ 		prepared.Parse.Syntax(), prepared.Symbols, resolver, previousTags, opts.Revision, prepared.Declarations,
+@@ -1154,6 +1161,8 @@ type nameResolver struct {
+ 	symbols         *symbol.Table
+ 	globalNames     map[string]symbol.ID
+ 	declarationTags map[source.Span]string
++	tagAliases      map[string]string
++	assignments     []symbol.Symbol
+ 	next            sema.Resolver
+ }
+ 
+@@ -1191,7 +1200,8 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
+ 	}
+ 	if item, ok := r.global(name); ok && item.Kind.IsCallable() {
+ 		return sema.Callable{
+-			ReturnTag: item.Tag, ParamTags: item.ParamTags, MinArgs: item.MinArgs, MaxArgs: item.MaxArgs,
++			ReturnTag: item.Tag, ParamTags: item.ParamTags, ReferenceParams: item.ReferenceParams,
++			MinArgs: item.MinArgs, MaxArgs: item.MaxArgs,
+ 		}, true
+ 	}
+ 	if next, ok := r.next.(sema.CallableResolver); ok {
+@@ -1201,9 +1211,21 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
+ }
+ 
+ func (r nameResolver) ResolveTag(tag string) string {
++	if expanded := r.tagAliases[tag]; expanded != "" {
++		return expanded
++	}
+ 	return resolveTagMacros(tag, r.macros)
+ }
+ 
++func (r nameResolver) HasAssignmentConversion(expected, actual string) bool {
++	for _, op := range r.assignments {
++		if op.Converts(expected, actual) {
++			return true
++		}
++	}
++	return false
++}
++
+ func (r nameResolver) ResolveDeclarationTag(original symbol.Symbol) (string, bool) {
+ 	if tag, ok := r.declarationTags[original.Span]; ok {
+ 		return tag, true
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/compact_result.go
 @@ -0,0 +1,57 @@
@@ -623,6 +675,60 @@
 +	cancel()
 +	if _, err := analysis.IndexSourceContext(ctx, text, opts); !errors.Is(err, context.Canceled) {
 +		t.Fatalf("cancel: %v", err)
++	}
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/navigation_tags_test.go
+@@ -0,0 +1,51 @@
++package analysis_test
++
++import (
++	"strings"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++func TestIncludedArgumentTags(t *testing.T) {
++	header := `
++#define TAG(%0) t_%0
++#define Item: TAG(Item):
++native TakeItem(Item:id);
++native Target:operator=(Source:value) = convert;
++native Source:Make();
++native TakeValue(Target:value);
++native TakeRef(&Target:value);
++native TakeArray(Target:value[]);
++native TakeOther(Other:value);
++`
++	for _, test := range []struct {
++		statement string
++		mismatch  bool
++	}{
++		{"TakeItem(item);", false},
++		{"TakeItem(value);", true},
++		{"TakeValue(Make());", false},
++		{"TakeValue(value);", false},
++		{"TakeRef(value);", true},
++		{"TakeArray(values);", true},
++		{"TakeOther(Make());", true},
++	} {
++		t.Run(test.statement, func(t *testing.T) {
++			src := "#include <api>\nmain(){new Item:item, Source:value, Source:values[2]; " + test.statement + "}\n"
++			opts := analysis.Options{URI: source.FileURI("main.pwn"), Includes: preprocess.MapResolver{"api": []byte(header)}}
++			result := analysis.Analyze([]byte(src), opts)
++			mismatch := false
++			for _, d := range result.Diagnostics {
++				if strings.Contains(d.Message, "argument 1 to") && strings.Contains(d.Message, "expects tag") {
++					mismatch = true
++				}
++			}
++			if mismatch != test.mismatch {
++				t.Fatalf("expected mismatch=%v, got %v", test.mismatch, result.Diagnostics)
++			}
++		})
 +	}
 +}
 --- /dev/null
@@ -1357,6 +1463,85 @@
 +	}
 +	return n
 +}
+--- a/vendor/github.com/pawnkit/pawn-analysis/sema/sema.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/sema/sema.go
+@@ -25,10 +25,11 @@ type Resolver interface {
+ 
+ // Callable describes an externally supplied function signature.
+ type Callable struct {
+-	ReturnTag string
+-	ParamTags []string
+-	MinArgs   int
+-	MaxArgs   int
++	ReturnTag       string
++	ParamTags       []string
++	ReferenceParams []int
++	MinArgs         int
++	MaxArgs         int
+ }
+ 
+ // CallableResolver optionally supplies signatures for resolved names.
+--- a/vendor/github.com/pawnkit/pawn-analysis/sema/tags.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/sema/tags.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"crypto/sha256"
+ 	"fmt"
++	"slices"
+ 	"strings"
+ 
+ 	"github.com/pawnkit/pawn-analysis/symbol"
+@@ -266,10 +267,11 @@ func (c *tagChecker) checkCall(node parser.SyntaxNode) {
+ 	}
+ 	callable, ok := c.reference(function)
+ 	var tags []string
++	var refs []int
+ 	if ok && callable.Kind.IsCallable() {
+-		tags = callable.ParamTags
++		tags, refs = callable.ParamTags, callable.ReferenceParams
+ 	} else if external, found := c.externalCallable(function.Text()); found {
+-		tags = external.ParamTags
++		tags, refs = external.ParamTags, external.ReferenceParams
+ 	} else {
+ 		return
+ 	}
+@@ -277,13 +279,34 @@ func (c *tagChecker) checkCall(node parser.SyntaxNode) {
+ 	index := 0
+ 	for it.Next() {
+ 		argument := it.Node()
+-		if index < len(tags) {
+-			c.checkExpected(argument, tags[index], fmt.Sprintf("argument %d to %s", index+1, function.Text()))
++		if index < len(tags) && tags[index] != "" {
++			expected := tags[index]
++			actual, known := c.tag(argument)
++			if known && !c.tagsCompatible(expected, actual) && (slices.Contains(refs, index) || !c.hasAssignmentConversion(expected, actual)) {
++				c.mismatch(argument, expected, actual, fmt.Sprintf("argument %d to %s", index+1, function.Text()))
++			}
+ 		}
+ 		index++
+ 	}
+ }
+ 
++// Pawn invokes a matching unary assignment operator for by-value arguments.
++// Reference and array parameters must retain the caller's storage and tag.
++func (c *tagChecker) hasAssignmentConversion(expected, actual string) bool {
++	if resolver, ok := c.resolver.(TagResolver); ok {
++		expected, actual = resolver.ResolveTag(expected), resolver.ResolveTag(actual)
++	}
++	if resolver, ok := c.resolver.(interface{ HasAssignmentConversion(string, string) bool }); ok && resolver.HasAssignmentConversion(expected, actual) {
++		return true
++	}
++	for _, op := range c.table.OperatorOverloads("operator=") {
++		if op.Converts(expected, actual) {
++			return true
++		}
++	}
++	return false
++}
++
+ func (c *tagChecker) checkInitializer(node parser.SyntaxNode) {
+ 	name, nameOK := node.Field("name")
+ 	value, valueOK := node.Field("initializer")
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/source_index.go
 @@ -0,0 +1,38 @@
@@ -1398,6 +1583,190 @@
 +		Preprocess: &preprocess.Result{Source: text, Files: []preprocess.FileInfo{{URI: opts.URI.String(), Content: text}}},
 +	}, nil
 +}
+--- a/vendor/github.com/pawnkit/pawn-analysis/symbol/build.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/symbol/build.go
+@@ -1,6 +1,7 @@
+ package symbol
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"fmt"
+ 	"strings"
+@@ -494,10 +495,10 @@ func (b *builder) walkFunction(scope ID, n parser.SyntaxNode) {
+ 	if strings.HasPrefix(name, "operator") {
+ 		kind = KindOperator
+ 	}
+-	minArgs, maxArgs, paramTags := functionSignature(n)
++	minArgs, maxArgs, paramTags, refs := functionSignature(n)
+ 	sym := Symbol{
+ 		Name: name, Kind: kind, Tag: extractTag(n), IsStatic: isStatic,
+-		MinArgs: minArgs, MaxArgs: maxArgs, ParamTags: paramTags, Span: b.spanOf(nameNode),
++		MinArgs: minArgs, MaxArgs: maxArgs, ParamTags: paramTags, ReferenceParams: refs, Span: b.spanOf(nameNode),
+ 	}
+ 	if selector, ok := n.Field("state"); ok {
+ 		sym.StateSelector = selector.Text()
+@@ -538,10 +539,10 @@ func normalizeFunctionName(name string) string {
+ 	return "operator" + strings.Join(strings.Fields(strings.TrimPrefix(name, "operator")), "")
+ }
+ 
+-func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string) {
++func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string, refs []int) {
+ 	params, ok := n.Field("parameters")
+ 	if !ok {
+-		return 0, 0, nil
++		return 0, 0, nil, nil
+ 	}
+ 	it := params.Children()
+ 	for it.Next() {
+@@ -552,7 +553,12 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
+ 		name, _ := param.Field("name")
+ 		_, generic := param.Field("generic")
+ 		if strings.Contains(param.Text(), "...") || generic && name.Text() == "va_args" {
+-			return minArgs, -1, tags
++			return minArgs, -1, tags, refs
++		}
++		_, array := param.Field("array")
++		prefix := name.Range().Start - param.Range().Start
++		if array || (prefix > 0 && prefix <= len(param.Bytes()) && bytes.IndexByte(param.Bytes()[:prefix], '&') >= 0) {
++			refs = append(refs, maxArgs)
+ 		}
+ 		maxArgs++
+ 		tags = append(tags, extractTag(param))
+@@ -560,7 +566,7 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
+ 			minArgs++
+ 		}
+ 	}
+-	return minArgs, maxArgs, tags
++	return minArgs, maxArgs, tags, refs
+ }
+ 
+ func (b *builder) walkParameter(scope ID, p parser.SyntaxNode) {
+--- a/vendor/github.com/pawnkit/pawn-analysis/symbol/symbol.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/symbol/symbol.go
+@@ -5,6 +5,7 @@ import (
+ 	"bytes"
+ 	"crypto/sha256"
+ 	"encoding/binary"
++	"slices"
+ 	"sort"
+ 	"sync"
+ 
+@@ -87,20 +88,27 @@ type ID int
+ 
+ // Symbol is one declaration.
+ type Symbol struct {
+-	ID            ID
+-	Name          string
+-	Kind          Kind
+-	Tag           string // declared tag, e.g. "Float"; "" if untagged.
+-	IsArray       bool
+-	IsConst       bool
+-	IsStatic      bool
+-	Scope         ID          // the scope this symbol is declared IN.
+-	FuncScope     ID          // for callable kinds with a body: the scope holding its parameters/locals; 0 otherwise.
+-	MinArgs       int         // required parameters for callable symbols.
+-	MaxArgs       int         // total parameters; -1 means variadic.
+-	ParamTags     []string    // parameter tags in declaration order.
+-	StateSelector string      // state selector text; empty for ordinary declarations.
+-	Span          source.Span // the declaration name's span.
++	ID              ID
++	Name            string
++	Kind            Kind
++	Tag             string // declared tag, e.g. "Float"; "" if untagged.
++	IsArray         bool
++	IsConst         bool
++	IsStatic        bool
++	Scope           ID          // the scope this symbol is declared IN.
++	FuncScope       ID          // for callable kinds with a body: the scope holding its parameters/locals; 0 otherwise.
++	MinArgs         int         // required parameters for callable symbols.
++	MaxArgs         int         // total parameters; -1 means variadic.
++	ParamTags       []string    // parameter tags in declaration order.
++	ReferenceParams []int       // zero-based indices of reference and array parameters.
++	StateSelector   string      // state selector text; empty for ordinary declarations.
++	Span            source.Span // the declaration name's span.
++}
++
++// Converts reports an exact unary assignment overload from actual to expected.
++func (s Symbol) Converts(expected, actual string) bool {
++	return s.Kind == KindOperator && s.Name == "operator=" && s.Tag == expected &&
++		len(s.ParamTags) == 1 && s.ParamTags[0] == actual && len(s.ReferenceParams) == 0
+ }
+ 
+ // StableID identifies a top-level declaration across source revisions.
+@@ -217,7 +225,12 @@ func writeStableSignature(buffer *bytes.Buffer, item Symbol) {
+ 	binary.LittleEndian.PutUint32(encoded[:4], uint32(item.MinArgs)) //nolint:gosec // Signed values retain their bit pattern.
+ 	binary.LittleEndian.PutUint32(encoded[4:], uint32(item.MaxArgs)) //nolint:gosec // -1 marks variadic functions.
+ 	buffer.Write(encoded[:])
+-	for _, tag := range item.ParamTags {
++	for i, tag := range item.ParamTags {
++		if slices.Contains(item.ReferenceParams, i) {
++			buffer.WriteByte(1)
++		} else {
++			buffer.WriteByte(0)
++		}
+ 		writeStableString(buffer, tag)
+ 	}
+ 	writeStableString(buffer, item.StateSelector)
+--- a/vendor/github.com/pawnkit/pawn-analysis/tag_aliases.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/tag_aliases.go
+@@ -1,6 +1,8 @@
+ package analysis
+ 
+ import (
++	"bytes"
++	"context"
+ 	"strings"
+ 	"unicode"
+ 
+@@ -9,6 +11,47 @@ import (
+ 
+ const maxTagAliasDepth = 32
+ 
++// A pattern such as "#define Item: TAG(Item):" matches the colon too.
++// Use the actual emitted tag, including nested macro substitutions. Ignore
++// patterns that produce more than a tag or change meaning within this file.
++func expandedTagAliases(ctx context.Context, pre *preprocess.Result) map[string]string {
++	var aliases map[string]string
++	for i, inv := range pre.MacroInvocations {
++		if i%1024 == 0 && ctx.Err() != nil {
++			return nil
++		}
++		if inv.File != 0 || inv.Range.End > len(pre.Source) || inv.Expansion.End > len(pre.ExpandedSource) {
++			continue
++		}
++		name := simpleTagPrefix(pre.Source[inv.Range.Start:inv.Range.End])
++		if name == "" {
++			continue
++		}
++		target := simpleTagPrefix(pre.ExpandedSource[inv.Expansion.Start:inv.Expansion.End])
++		if aliases == nil {
++			aliases = make(map[string]string)
++		}
++		if earlier, ok := aliases[name]; ok && earlier != target {
++			target = ""
++		}
++		aliases[name] = target
++	}
++	return aliases
++}
++
++func simpleTagPrefix(text []byte) string {
++	if len(text) < 2 || text[len(text)-1] != ':' || !isTagIdentifierStart(text[0]) {
++		return ""
++	}
++	name := bytes.TrimSpace(text[:len(text)-1])
++	for _, c := range name {
++		if !isTagIdentifierPart(c) {
++			return ""
++		}
++	}
++	return string(name)
++}
++
+ func resolveTagMacros(text string, macros map[string]preprocess.Macro) string {
+ 	if text == "" || len(macros) == 0 {
+ 		return text
 --- a/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
 +++ b/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
 @@ -39,7 +39,7 @@ func (m *CompactModel) declareCompact(decl, nameNode syntax.NodeID, kind SymbolK
@@ -1941,3 +2310,72 @@
  	lineTable   *sourceinfo.LineTable
  	syntaxIndex *walk.Index
  }
+--- a/vendor/github.com/pawnkit/pawn-parser/literals.go
++++ b/vendor/github.com/pawnkit/pawn-parser/literals.go
+@@ -18,7 +18,7 @@ func (p *parser[N, S]) parsePrimary() N {
+ 	case token.StringLiteral, token.PackedString:
+ 		return p.parseStringConcat()
+ 	case token.Hash:
+-		if p.peekKind(1) == token.Identifier {
++		if p.isStringizeStart() {
+ 			return p.parseStringConcat()
+ 		}
+ 		p.advance()
+@@ -70,7 +70,20 @@ func (p *parser[N, S]) isStringPartStart() bool {
+ 	if p.at(token.Identifier) || p.at(token.MacroParam) || isKeywordToken(p.curKind()) {
+ 		return true
+ 	}
+-	return p.at(token.Hash) && p.peekKind(1) == token.Identifier
++	return p.isStringizeStart()
++}
++
++// Object macros in a stringized value may already have expanded to a
++// number, including in the middle of a concatenated string.
++func (p *parser[N, S]) isStringizeStart() bool {
++	if !p.at(token.Hash) {
++		return false
++	}
++	switch p.peekKind(1) {
++	case token.Identifier, token.IntLiteral, token.FloatLiteral:
++		return true
++	}
++	return false
+ }
+ 
+ func (p *parser[N, S]) parseStringPart() N {
+@@ -87,7 +100,11 @@ func (p *parser[N, S]) parseStringPart() N {
+ func (p *parser[N, S]) parseStringizeExpression() N {
+ 	hash := p.advance() // '#'
+ 	nameTok := p.advance()
+-	name := p.sink.NewLeaf(KindIdentifier, nameTok)
++	kind := KindIdentifier
++	if nameTok.Kind != token.Identifier {
++		kind = KindLiteral
++	}
++	name := p.sink.NewLeaf(kind, nameTok)
+ 	node := p.sink.Store(Node{Kind: KindStringizeExpression, Tok: hash, Start: hash.Start.Offset, End: nameTok.End.Offset, Leading: hash.LeadingTrivia, Trailing: nameTok.TrailingTrivia})
+ 	p.sink.SetField(node, fieldName, name)
+ 	p.sink.AddChild(node, name)
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-parser/numeric_stringize_test.go
+@@ -0,0 +1,20 @@
++package parser
++
++import "testing"
++
++func TestStringizedNumbersInDeclarations(t *testing.T) {
++	text := []byte("static stock version[] = #2 \".\" #13 \".\" #0x08;\nnew label[] = \"v\" #1.5;\nstock After() { return 1; }\n")
++	full := Parse(text)
++	compact := ParseCompact(text, ParseOptions{})
++	if full.HasParseErrors() || compact.HasParseErrors() {
++		t.Fatalf("full=%+v compact=%+v", full.Diagnostics, compact.Diagnostics)
++	}
++	it := compact.Syntax().Declarations()
++	for it.Next() {
++		n := it.Declaration()
++		if name, ok := n.Field("name"); ok && n.Kind() == KindFunctionDefinition && name.Text() == "After" {
++			return
++		}
++	}
++	t.Fatal("missing function after numeric stringization")
++}

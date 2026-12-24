@@ -4,8 +4,8 @@
   "tools": [
     {
       "name": "pawnlsp",
-      "version": "0.33.75-pawnide.15",
-      "executableSha256": "5cbd87af03d6ccb77944e73a55eb79a7128dc50405a96b42fb43c1f360db8a3d",
+      "version": "0.33.75-pawnide.16",
+      "executableSha256": "8aad0b10b951aa965441fc043aea677c0653bf3ae988847ca8694143ecd05751",
       "destination": "pawnlsp-x86_64-pc-windows-msvc.exe",
       "license": "MIT",
       "sourceBuild": "pawnlsp-build.json",

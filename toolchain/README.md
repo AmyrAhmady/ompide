@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.15`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.16`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -136,6 +136,19 @@ keeps only repeated inputs within a fixed token budget, and expansion uses
 compact blocks until the final token count is known. The linter can reuse
 semantic facts for the same include with identical active branches while
 keeping each include's defines and references separate.
+
+Version `.16` resolves file IDs through the analysis registry when looking up
+definitions, references and workspace symbols. Including a header more than
+once can change the order of the preprocessor's file list. Each lookup uses
+the source bytes for the registered URI, including unsaved edits. When parser
+recovery mistakes a call for a declaration, the module's own syntax can
+identify the call at the same position. Macro-generated names still navigate
+to the source invocation.
+
+The parser now accepts stringized numbers such as `#2 "." #13` after macro
+expansion, so later includes remain visible. Argument checks use observed
+tag expansions and recognize matching assignment operators for values.
+Reference and array arguments still require compatible tags.
 
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
 checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,

@@ -2910,7 +2910,7 @@ index 6a1296c..c97a8c6 100644
  		for _, occurrence := range occurrences {
  			if occurrence.declaration {
 diff --git a/lsp/workspace.go b/lsp/workspace.go
-index f834c01..bdb1c17 100644
+index f834c01..114bc7d 100644
 --- a/lsp/workspace.go
 +++ b/lsp/workspace.go
 @@ -2,6 +2,7 @@ package lsp
@@ -3186,13 +3186,14 @@ index f834c01..bdb1c17 100644
  }
  
  type workspaceOverlayResolver struct {
-@@ -309,35 +363,42 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -309,35 +363,44 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  	queryText := strings.ToLower(params.Query)
  	items := make([]map[string]any, 0)
  	seen := make(map[string]bool)
 -	for uri, result := range s.workspaceResults() {
 +	indexesByURI := make(lineIndexSet)
-+	for _, result := range s.workspaceResults() {
++	results := s.workspaceResults()
++	for _, result := range results {
  		if result == nil || result.Symbols == nil {
  			continue
  		}
@@ -3212,14 +3213,15 @@ index f834c01..bdb1c17 100644
 -					if relative, err := filepath.Rel(index.root, path); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
 -						container = filepath.ToSlash(relative)
 -						break
++		sources := navigationSources{result: result}
 +		for _, table := range navigationTables(result) {
 +			for _, item := range table.Symbols {
 +				scope, ok := table.Scope(item.Scope)
 +				if !ok || scope.Kind != symbol.ScopeFile || queryText != "" && !strings.Contains(strings.ToLower(item.Name), queryText) {
 +					continue
 +				}
-+				uri, text, ok := analysisSourceAt(result, item.Span.File)
-+				if !ok {
++				uri, text, ok := sources.lookup(item.Span.File)
++				if !ok || sources.isSourceCall(results[uri], table, item) {
 +					continue
 +				}
 +				key := fmt.Sprintf("%s:%d:%s", uri, item.Span.Start, item.Name)
@@ -3252,7 +3254,7 @@ index f834c01..bdb1c17 100644
  		}
  	}
  	sort.Slice(items, func(i, j int) bool {
-@@ -349,9 +410,13 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -349,15 +412,20 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  }
  
  func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
@@ -3267,7 +3269,106 @@ index f834c01..bdb1c17 100644
  		if result == nil || result.Symbols == nil || result.Preprocess == nil {
  			continue
  		}
-@@ -432,7 +497,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
+-		add := func(span coresource.Span, declaration bool) {
+-			uri, text, ok := analysisSourceAt(result, span.File)
+-			if !ok {
++		sources := navigationSources{result: result}
++		add := func(span coresource.Span, table *symbol.Table, decl *symbol.Symbol) {
++			uri, text, ok := sources.lookup(span.File)
++			if !ok || (decl != nil && sources.isSourceCall(results[uri], table, *decl)) {
+ 				return
+ 			}
+ 			key := fmt.Sprintf("%s:%d:%d", uri, span.Start, span.End)
+@@ -366,14 +434,14 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+ 			}
+ 			seen[key] = true
+ 			items = append(items, workspaceOccurrence{
+-				uri: uri, text: text, span: span, declaration: declaration,
++				uri: uri, text: text, span: span, declaration: decl != nil,
+ 			})
+ 		}
+ 		for _, table := range navigationTables(result) {
+ 			for _, item := range table.Symbols {
+ 				scope, ok := table.Scope(item.Scope)
+ 				if ok && scope.Kind == symbol.ScopeFile && item.Name == name {
+-					add(item.Span, true)
++					add(item.Span, table, &item)
+ 				}
+ 			}
+ 			for _, reference := range table.References {
+@@ -390,7 +458,7 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+ 						continue
+ 					}
+ 				}
+-				add(reference.Span, false)
++				add(reference.Span, table, nil)
+ 			}
+ 		}
+ 	}
+@@ -403,16 +471,16 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+ 	return items
+ }
+ 
+-func analysisSourceAt(result *analysis.Result, file coresource.FileID) (coresource.URI, []byte, bool) {
+-	if result == nil || result.Preprocess == nil {
+-		return "", nil, false
+-	}
+-	index := int(file) - 1
+-	if index >= 0 && index < len(result.Preprocess.Files) {
+-		source := result.Preprocess.Files[index]
+-		return coresource.URI(source.URI), source.Content, true
+-	}
+-	if result.Registry == nil {
++// A file ID identifies a unique URI. Preprocessing records every include
++// occurrence, so repeated headers can shift every subsequent slice index.
++type navigationSources struct {
++	result   *analysis.Result
++	includes map[coresource.URI][]byte
++}
++
++func (sources *navigationSources) lookup(file coresource.FileID) (coresource.URI, []byte, bool) {
++	result := sources.result
++	if result == nil || result.Registry == nil || result.Preprocess == nil {
+ 		return "", nil, false
+ 	}
+ 	uri, ok := result.Registry.URI(file)
+@@ -422,7 +490,34 @@ func analysisSourceAt(result *analysis.Result, file coresource.FileID) (coresour
+ 	if file == result.File {
+ 		return uri, result.Preprocess.Source, true
+ 	}
+-	return "", nil, false
++	if sources.includes == nil {
++		sources.includes = make(map[coresource.URI][]byte)
++		for _, source := range result.Preprocess.Files {
++			sources.includes[coresource.URI(source.URI)] = source.Content
++		}
++	}
++	text, ok := sources.includes[uri]
++	return uri, text, ok
++}
++
++// After error recovery in a combined expansion, a call can look like a
++// file-level prototype. Require an exact call in the original syntax to
++// contradict it. Macro-generated names and whole invocations remain valid.
++func (sources *navigationSources) isSourceCall(source *analysis.Result, table *symbol.Table, item symbol.Symbol) bool {
++	if table != sources.result.ExpandedSymbols || item.Kind != symbol.KindFunction || source == nil || source.Symbols == nil {
++		return false
++	}
++	span := item.Span
++	span.File = source.File
++	if _, ok := source.Symbols.DeclarationAt(span); ok {
++		return false
++	}
++	for _, ref := range source.Symbols.References {
++		if ref.IsCall && ref.Span == span && ref.Name == item.Name {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string) []map[string]any {
+@@ -432,7 +527,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
  			indexes[label] = index
  		}
  	}
@@ -3276,7 +3377,7 @@ index f834c01..bdb1c17 100644
  		if result == nil || result.Symbols == nil {
  			continue
  		}
-@@ -519,3 +584,22 @@ func skipWorkspaceDirectory(name string) bool {
+@@ -519,3 +614,22 @@ func skipWorkspaceDirectory(name string) bool {
  func workspaceSourceExtension(extension string) bool {
  	return strings.EqualFold(extension, ".pwn") || strings.EqualFold(extension, ".inc")
  }
@@ -3355,10 +3456,20 @@ index 0000000..327d72a
 +	}
 +}
 diff --git a/lsp/workspace_test.go b/lsp/workspace_test.go
-index 56a32ea..d5731e3 100644
+index 56a32ea..806d5ae 100644
 --- a/lsp/workspace_test.go
 +++ b/lsp/workspace_test.go
-@@ -160,7 +160,7 @@ func TestWorkspaceEntryUsesOpenInclude(t *testing.T) {
+@@ -73,7 +73,8 @@ func TestAnalysisSourceAtMapsExpandedInclude(t *testing.T) {
+ 		if item.Name != "Shared" {
+ 			continue
+ 		}
+-		uri, text, ok := analysisSourceAt(result, item.Span.File)
++		sources := navigationSources{result: result}
++		uri, text, ok := sources.lookup(item.Span.File)
+ 		if !ok || uri.String() != coresource.FileURI("/project/helper.inc").String() || !strings.Contains(string(text), "new Shared") {
+ 			t.Fatalf("include source = %q %q %v; file=%d files=%#v", uri, text, ok, item.Span.File, result.Preprocess.Files)
+ 		}
+@@ -160,7 +161,7 @@ func TestWorkspaceEntryUsesOpenInclude(t *testing.T) {
  	includes, _, projectRoot, entry := loadProjectContext(mainPath)
  	graph, err := analyzeWorkspaceEntry(context.Background(), projectRoot, entry, map[string][]byte{
  		workspacePathKey(includePath): []byte("stock OpenVersion() {}\n"),
@@ -3367,7 +3478,7 @@ index 56a32ea..d5731e3 100644
  	if err != nil {
  		t.Fatal(err)
  	}
-@@ -181,7 +181,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
+@@ -181,7 +182,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
  	first := []byte("stock First(value) { return value + 1; }\nstock Second(value) { return value + 2; }\n")
  	previous, err := analyzeWorkspaceEntry(
  		context.Background(), root, entry, map[string][]byte{workspacePathKey(entry): first},
@@ -3376,7 +3487,7 @@ index 56a32ea..d5731e3 100644
  	)
  	if err != nil {
  		t.Fatal(err)
-@@ -189,7 +189,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
+@@ -189,7 +190,7 @@ func TestWorkspaceEntryReusesPreviousAnalysis(t *testing.T) {
  	second := []byte("stock First(value) { return value + 3; }\nstock Second(value) { return value + 2; }\n")
  	current, err := analyzeWorkspaceEntry(
  		context.Background(), root, entry, map[string][]byte{workspacePathKey(entry): second},
@@ -3385,7 +3496,7 @@ index 56a32ea..d5731e3 100644
  	)
  	if err != nil {
  		t.Fatal(err)
-@@ -456,7 +456,7 @@ func TestRealProjectIncrementalAnalysisLatency(t *testing.T) {
+@@ -456,7 +457,7 @@ func TestRealProjectIncrementalAnalysisLatency(t *testing.T) {
  	tokenCache := preprocess.NewTokenCache()
  	previous, err := analyzeWorkspaceEntry(
  		context.Background(), projectRoot, resolvedEntry,
@@ -3394,7 +3505,7 @@ index 56a32ea..d5731e3 100644
  	)
  	if err != nil {
  		t.Fatal(err)
-@@ -538,7 +538,7 @@ func BenchmarkRealProjectWarmLint(b *testing.B) {
+@@ -538,7 +539,7 @@ func BenchmarkRealProjectWarmLint(b *testing.B) {
  	graph, err := analyzeWorkspaceEntry(
  		context.Background(), projectRoot, resolvedEntry,
  		map[string][]byte{workspacePathKey(entry): text}, includes, nil,
@@ -3403,3 +3514,59 @@ index 56a32ea..d5731e3 100644
  	)
  	if err != nil {
  		b.Fatal(err)
+@@ -573,3 +574,55 @@ func TestReusableWorkspaceGraphSurvivesPendingRefresh(t *testing.T) {
+ 		t.Fatalf("graph = %p, want current %p", got, current)
+ 	}
+ }
++
++func TestRepeatedIncludeNavigation(t *testing.T) {
++	root := t.TempDir()
++	entry := filepath.Join(root, "main.pwn")
++	header := filepath.Join(root, "lib.inc")
++	module := filepath.Join(root, "module.pwn")
++	writeNavigationSource(t, filepath.Join(root, "pawn.json"), `{"entry":"main.pwn"}`)
++	writeNavigationSource(t, entry, "#include \"guard.inc\"\n#include \"guard.inc\"\n#include \"lib.inc\"\n#include \"module.pwn\"\n")
++	writeNavigationSource(t, filepath.Join(root, "guard.inc"), "#if defined INCLUDED\n#endinput\n#endif\n#define INCLUDED\n")
++	writeNavigationSource(t, header, "native Old();\n")
++	writeNavigationSource(t, module, "main(){ Spawn(); CheckRange(); }\n")
++	overlay := []byte("#define MAJOR 2\nstatic stock version[] = #MAJOR \".\" #13;\nnative Spawn();\nstock CheckRange() {return 1;}\n#define Hook WrappedHook\npublic Hook(){}\n")
++	includes, _, projectRoot, entry := loadProjectContext(entry)
++	files, graph, err := buildWorkspaceIndex(t.Context(), projectRoot, entry, map[string][]byte{workspacePathKey(header): overlay}, includes, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	files[coresource.FileURI(entry)] = graph
++	for name, spelling := range map[string]string{"Spawn": "Spawn", "CheckRange": "CheckRange", "WrappedHook": "Hook"} {
++		items := workspaceOccurrencesFrom(files, name)
++		if workspaceDeclarationCount(items) != 1 {
++			t.Fatalf("%s: expected one declaration, got %d", name, workspaceDeclarationCount(items))
++		}
++		for _, item := range items {
++			if item.declaration && (item.uri != coresource.FileURI(header) || !bytes.Equal(item.text, overlay) || string(item.text[item.span.Start:item.span.End]) != spelling) {
++				t.Fatalf("%s mapped to %s %v", name, item.uri, item.span)
++			}
++		}
++	}
++}
++
++func TestExpandedPrototypeDoesNotOverrideSourceCall(t *testing.T) {
++	root := t.TempDir()
++	uri := coresource.FileURI(filepath.Join(root, "module.pwn"))
++	main := coresource.FileURI(filepath.Join(root, "main.pwn"))
++	// Simulate recovery at file scope in an expansion while the module's
++	// own tree still sees a call at exactly the same byte offset.
++	raw := analysis.Analyze([]byte("main(){ Run(); }"), analysis.Options{URI: uri})
++	graph := analysis.Analyze([]byte("native Run();\n#include <module>\n"), analysis.Options{
++		URI: main, Includes: testIncludeResolver{content: []byte("        Run();"), uri: uri.String()}, RetainExpanded: true,
++	})
++	files := map[coresource.URI]*analysis.Result{main: graph, uri: raw}
++	items := workspaceOccurrencesFrom(files, "Run")
++	if len(items) != 2 || workspaceDeclarationCount(items) != 1 {
++		t.Fatalf("expected one native and one call, got %v", items)
++	}
++	for _, item := range items {
++		if item.declaration != (item.uri == main) {
++			t.Fatalf("wrong declaration at %s", item.uri)
++		}
++	}
++}
