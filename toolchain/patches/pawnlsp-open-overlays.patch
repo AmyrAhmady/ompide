@@ -320,7 +320,7 @@ index 0fc50df..b385053 100644
  
  func containingFunctionName(root parser.SyntaxNode, offset int) string {
 diff --git a/lsp/diagnostics.go b/lsp/diagnostics.go
-index f68bc04..b8f0808 100644
+index f68bc04..1fa1773 100644
 --- a/lsp/diagnostics.go
 +++ b/lsp/diagnostics.go
 @@ -1,7 +1,9 @@
@@ -499,6 +499,15 @@ index f68bc04..b8f0808 100644
  	set[uri] = index
  	return index
  }
+@@ -284,7 +345,7 @@ func analysisGraphDiagnosticItems(result *analysis.Result) map[coresource.URI][]
+ 	macros := newMacroInvocationIndex(result)
+ 	for _, finding := range result.Diagnostics {
+ 		uri, ok := result.Registry.URI(finding.Primary.File)
+-		if !ok || macroDiagnostic(macros, finding) {
++		if !ok || (finding.Primary.File == result.File && macroDiagnostic(macros, finding)) {
+ 			continue
+ 		}
+ 		items[uri] = append(items[uri], lspDiagnostic{
 @@ -320,23 +381,30 @@ func (s *server) workspaceGraphContext(ctx context.Context, doc *document) (*ana
  	}
  }

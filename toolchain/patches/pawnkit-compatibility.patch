@@ -487,6 +487,15 @@
  		})
  	}
  	if reusedPreprocess {
+@@ -314,7 +317,7 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+ 		invocations := macroInvocationRanges(pre)
+ 		table.Diagnostics = removeRawMacroRedeclarations(table.Diagnostics, pre, fileID, invocations)
+ 		if expandedTable != nil {
+-			expandedTable.Diagnostics = removeMacroDeclarationDiagnostics(expandedTable.Diagnostics, invocations)
++			expandedTable.Diagnostics = removeMacroDeclarationDiagnostics(expandedTable.Diagnostics, fileID, invocations)
+ 		}
+ 	}
+ 	diagnostics := pre.ToRegistryDiagnostics(registry, fileID)
 @@ -802,6 +805,10 @@ func CompleteContext(ctx context.Context, prepared *Result, opts Options) (*Resu
  	}
  	stage = beginStage(opts.Trace, StageSemanticTags)
@@ -498,6 +507,21 @@
  	tagDiagnostics, tagCache, reusedTags, err := sema.CheckTagsCachedIndexedContext(
  		ctx,
  		prepared.Parse.Syntax(), prepared.Symbols, resolver, previousTags, opts.Revision, prepared.Declarations,
+@@ -1040,12 +1047,12 @@ func hasRedeclarationDiagnostics(table *symbol.Table) bool {
+ }
+ 
+ func removeMacroDeclarationDiagnostics(
+-	items []diagnostic.Diagnostic,
++	items []diagnostic.Diagnostic, root source.FileID,
+ 	invocations []preprocess.ByteRange,
+ ) []diagnostic.Diagnostic {
+ 	result := items[:0]
+ 	for _, item := range items {
+-		if item.Code != "pawn-analysis:symbol/redeclared" || !insideMacroInvocation(item.Primary, invocations) {
++		if item.Code != "pawn-analysis:symbol/redeclared" || item.Primary.File != root || !insideMacroInvocation(item.Primary, invocations) {
+ 			result = append(result, item)
+ 		}
+ 	}
 @@ -1154,6 +1161,8 @@ type nameResolver struct {
  	symbols         *symbol.Table
  	globalNames     map[string]symbol.ID
@@ -785,6 +809,97 @@
 +		t.Fatal("discarding lexer views changed preprocessing")
 +	}
 +}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/declared_names.go
+@@ -0,0 +1,40 @@
++package preprocess
++
++import "github.com/pawnkit/pawn-parser/token"
++
++// Pawn's defined operator can also see earlier native and enum declarations.
++// Track their headers in the active, expanded stream, including when a
++// navigation pass discards the included tokens. These are not replacements.
++type declaredNames struct {
++	names  map[string]bool
++	header token.Kind
++	name   string
++}
++
++func (d *declaredNames) observe(t ptok) {
++	switch t.Kind {
++	case token.KwNative, token.KwEnum:
++		d.header = t.Kind
++		d.name = ""
++		return
++	}
++	if d.header == token.Invalid {
++		return
++	}
++	switch t.Kind {
++	case token.Identifier:
++		d.name = t.text
++		return
++	case token.Colon:
++		d.name = ""
++		return
++	case token.LParen, token.LBrace:
++		if d.name != "" && (t.Kind == token.LParen || d.header == token.KwEnum) {
++			if d.names == nil {
++				d.names = make(map[string]bool)
++			}
++			d.names[d.name] = true
++		}
++	}
++	d.header = token.Invalid
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/declared_names_test.go
+@@ -0,0 +1,45 @@
++package preprocess
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestDefinedNativeAndEnum(t *testing.T) {
++	const header = `#if defined Call
++new TooEarly;
++#endif
++#if 0
++native Hidden();
++#endif
++native bool:Call() = Other;
++enum Levels { Low, High }
++`
++	const src = `#include <api>
++#if defined(Call) && defined Levels && !defined Hidden
++new Visible;
++#else
++new Wrong;
++#endif
++`
++	for _, rootOnly := range []bool{false, true} {
++		result := Run([]byte(src), Options{RootOutputOnly: rootOnly, Resolver: MapResolver{"api": []byte(header)}})
++		text := string(result.ExpandedSource)
++		if !strings.Contains(text, "Visible") || strings.Contains(text, "Wrong") || strings.Contains(text, "TooEarly") {
++			t.Fatalf("rootOnly=%v: %s", rootOnly, text)
++		}
++	}
++}
++
++func TestSplitIdentifierPattern(t *testing.T) {
++	const src = `#define PAIR:%0_%1(%2) %1_%0(%2)
++PAIR:Lib_On_Test(3)
++PAIR:Missing(4)
++PAIR:"Lib_OnTest"(5)
++PAIR:Next_Run(6)
++`
++	text := strings.Join(strings.Fields(string(Run([]byte(src), Options{}).ExpandedSource)), "")
++	if text != `On_Test_Lib(3)PAIR:Missing(4)PAIR:"Lib_OnTest"(5)Run_Next(6)` {
++		t.Fatal(text)
++	}
++}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/directives.go
 @@ -28,15 +28,16 @@ func (e *engine) diag(f *frame, code Code, severity diagnostic.Severity, message
@@ -824,7 +939,7 @@
  }
  
  const (
-@@ -291,24 +297,13 @@ func (f *frame) currentActive() bool {
+@@ -291,24 +297,14 @@ func (f *frame) currentActive() bool {
  	return f.condStack[len(f.condStack)-1].branchActive
  }
  
@@ -846,11 +961,12 @@
  	steps        uint32
  	macros       *macroTable
 -	out          []token.Token
++	declarations declaredNames
 +	out          outputBuilder
  	expandedBuf  []byte
  	branches     []Branch
  	includes     []Include
-@@ -321,6 +316,8 @@ type engine struct {
+@@ -321,6 +317,8 @@ type engine struct {
  	stopped      bool
  	includeStack map[string]int
  	condition    *conditionExpansion
@@ -859,7 +975,7 @@
  
  	depthLimitWarned bool
  }
-@@ -372,16 +369,12 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
+@@ -372,16 +370,12 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
  		return nil, err
  	}
  	e.files[0].Tokens = originalTokens
@@ -876,7 +992,7 @@
  
  	return &Result{
  		Files:                 e.files,
-@@ -390,7 +383,7 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
+@@ -390,7 +384,7 @@ func run(src []byte, opts Options, ctx context.Context, cancellable bool) (*Resu
  		OriginalTokens:        originalTokens,
  		OriginalCompactTokens: originalCompactTokens,
  		OriginalTrivia:        originalTrivia,
@@ -885,7 +1001,7 @@
  		Branches:              e.branches,
  		Includes:              e.includes,
  		MacroInvocations:      e.invocations,
-@@ -416,24 +409,6 @@ func (e *engine) pollCancellation() bool {
+@@ -416,24 +410,6 @@ func (e *engine) pollCancellation() bool {
  	return false
  }
  
@@ -930,10 +1046,11 @@
  				return
  			case MacroFunctionLike:
  				if f.cur().Kind == token.LParen {
-@@ -54,37 +56,20 @@ func (e *engine) appendOut(t ptok) {
+@@ -54,37 +56,21 @@ func (e *engine) appendOut(t ptok) {
  		e.condition.tokens = append(e.condition.tokens, t)
  		return
  	}
++	e.declarations.observe(t)
 +	if e.opts.RootOutputOnly && len(e.includeStack) != 0 {
 +		return
 +	}
@@ -975,7 +1092,7 @@
  }
  
  func (e *engine) appendAllOut(toks []ptok) {
-@@ -116,13 +101,22 @@ func nestedInvocationSpan(start, end ptok) token.Span {
+@@ -116,13 +102,22 @@ func nestedInvocationSpan(start, end ptok) token.Span {
  	return token.Span{File: start.file, Start: start.Start, End: end.End}
  }
  
@@ -1004,7 +1121,7 @@
  }
  
  func (e *engine) expandFunctionAt(f *frame, tok token.Token, m Macro) {
-@@ -217,7 +211,7 @@ func substituteParams(m Macro, args [][]ptok, inv token.Span) []ptok {
+@@ -217,7 +212,7 @@ func substituteParams(m Macro, args [][]ptok, inv token.Span) []ptok {
  	if m.textualBody {
  		return substituteText(m, args, inv)
  	}
@@ -1013,7 +1130,7 @@
  	for _, bt := range m.Body {
  		if bt.Kind == token.MacroParam {
  			if idx, isParam := parseParamIndex(bt.text); isParam {
-@@ -252,7 +246,7 @@ func (e *engine) expandInvocation(f *frame, inv token.Span, toks []ptok, name st
+@@ -252,7 +247,7 @@ func (e *engine) expandInvocation(f *frame, inv token.Span, toks []ptok, name st
  	e.recordInvocation(inv)
  	start := len(e.expandedBuf)
  	sourcePos := f.pos
@@ -1022,7 +1139,7 @@
  	if f.pos > sourcePos {
  		e.invocations[index].Range.End = f.toks[f.pos-1].End.Offset
  	}
-@@ -272,6 +266,18 @@ type expansionCursor struct {
+@@ -272,6 +267,18 @@ type expansionCursor struct {
  	pos    int
  	tail   *expansionCursor
  	frame  *frame
@@ -1041,7 +1158,7 @@
  }
  
  func (c *expansionCursor) peek(offset int, pattern bool) (ptok, bool) {
-@@ -321,7 +327,7 @@ func (e *engine) consumeNested(f *frame, cursor *expansionCursor, start, end pto
+@@ -321,7 +328,7 @@ func (e *engine) consumeNested(f *frame, cursor *expansionCursor, start, end pto
  	return inv
  }
  
@@ -1050,7 +1167,7 @@
  	if depth > e.opts.MaxExpansionDepth {
  		e.truncated = true
  		if !e.depthLimitWarned {
-@@ -338,7 +344,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+@@ -338,7 +345,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
  		e.appendAllOut(toks)
  		return
  	}
@@ -1059,7 +1176,7 @@
  	for cursor.pos < len(toks) {
  		if e.truncated || e.pollCancellation() {
  			break
-@@ -349,16 +355,16 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+@@ -349,16 +356,16 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
  			e.appendOut(t)
  			continue
  		}
@@ -1080,7 +1197,7 @@
  						continue
  					}
  					e.appendOut(t)
-@@ -366,12 +372,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+@@ -366,12 +373,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
  				}
  				switch m.Kind {
  				case MacroObjectLike:
@@ -1094,7 +1211,7 @@
  					continue
  				case MacroFunctionLike:
  					if next, ok := cursor.peek(0, false); ok && next.Kind == token.LParen {
-@@ -380,7 +381,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
+@@ -380,7 +382,7 @@ func (e *engine) expandReplacement(f *frame, toks []ptok, tail *expansionCursor,
  							last, _ := cursor.peek(consumed-1, false)
  							inv := e.consumeNested(f, cursor, t, last, consumed)
  							sub := substituteParams(m, args, inv)
@@ -1114,6 +1231,40 @@
  	e.steps = expansion.steps
  	if expansion.cancelled != nil {
  		e.cancelled = expansion.cancelled
+@@ -33,7 +33,7 @@ func (e *engine) evalCondition(toks []token.Token, source []byte) (value int64,
+ 	if expansion.truncated || expansion.cancelled != nil {
+ 		return 0, false
+ 	}
+-	p := &exprEval{toks: condition.tokens, macros: e.macros}
++	p := &exprEval{toks: condition.tokens, macros: e.macros, declarations: e.declarations.names}
+ 	v := p.parseLogicalOr()
+ 	if p.unknown || p.pos != len(p.toks) {
+ 		return 0, false
+@@ -56,10 +56,11 @@ func (c *conditionExpansion) keepUnexpanded(kind token.Kind) bool {
+ }
+ 
+ type exprEval struct {
+-	toks    []ptok
+-	pos     int
+-	macros  *macroTable
+-	unknown bool
++	toks         []ptok
++	pos          int
++	macros       *macroTable
++	declarations map[string]bool
++	unknown      bool
+ }
+ 
+ func (p *exprEval) atEnd() bool { return p.pos >= len(p.toks) }
+@@ -286,7 +287,7 @@ func (p *exprEval) parseDefined() int64 {
+ 		}
+ 		p.advance()
+ 	}
+-	return boolToInt(p.macros.defined(name))
++	return boolToInt(p.macros.defined(name) || p.declarations[name])
+ }
+ 
+ func parseIntLiteral(text string) int64 {
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/includes.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/includes.go
 @@ -74,9 +74,11 @@ func (e *engine) handleInclude(f *frame, hash token.Token, optional bool) {
@@ -1304,7 +1455,7 @@
 +}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
-@@ -10,11 +10,14 @@ import (
+@@ -10,11 +10,15 @@ import (
  // matchPattern works on token accessors so scanning an invocation never copies
  // the remaining file. Captures stop at their next literal delimiter, with nested
  // groups and quoted tokens kept intact. Failed matches consume no source.
@@ -1315,13 +1466,14 @@
 +	e.captures = e.captures[:0]
  	args := make([][]ptok, m.ParamCount)
  	position := 0
++	var suffix ptok
  	for index := 0; index < len(m.pattern.tokens); index++ {
 -		if cancelled() {
 +		if e.pollCancellation() {
  			return nil, 0, false
  		}
  		pattern := m.pattern.tokens[index]
-@@ -23,10 +26,10 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+@@ -23,19 +27,35 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
  				return nil, 0, false
  			}
  			delimiter := m.pattern.tokens[index+1]
@@ -1334,7 +1486,32 @@
  					return nil, 0, false
  				}
  				item, ok := at(position)
-@@ -49,10 +52,11 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+ 				if !ok || item.Kind == token.EOF {
+ 					return nil, 0, false
+ 				}
++				if suffix.text != "" {
++					item, suffix = suffix, ptok{}
++				}
+ 				if len(stack) == 0 && samePatternToken(item, delimiter) {
+ 					break
+ 				}
++				// A literal between captures can fall inside one identifier,
++				// e.g. %0_%1 in Lib_OnInit. Consume the delimiter here and
++				// leave the cursor on this token until its suffix is consumed.
++				if len(stack) == 0 && delimiter.Kind == token.Identifier && item.Kind == token.Identifier &&
++					index+2 < len(m.pattern.tokens) && m.pattern.tokens[index+2].Kind == token.MacroParam {
++					if cut := strings.Index(item.text, delimiter.text); cut > 0 && cut+len(delimiter.text) < len(item.text) {
++						left := identifierPart(item, 0, cut)
++						suffix = identifierPart(item, cut+len(delimiter.text), len(item.text))
++						e.captures = append(e.captures, left)
++						index++
++						break
++					}
++				}
+ 				switch item.Kind {
+ 				case token.LParen:
+ 					stack = append(stack, token.RParen)
+@@ -49,10 +69,11 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
  					}
  					stack = stack[:len(stack)-1]
  				}
@@ -1348,7 +1525,23 @@
  			continue
  		}
  		item, ok := at(position)
-@@ -69,13 +73,13 @@ func samePatternToken(a, b ptok) bool {
+@@ -64,18 +85,29 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+ 	return args, position, true
+ }
+ 
++func identifierPart(item ptok, start, end int) ptok {
++	item.text = item.text[start:end]
++	item.Start.Offset += start
++	item.Start.Col += start
++	item.End = item.Start
++	item.End.Offset += len(item.text)
++	item.End.Col += len(item.text)
++	item.Kind = lexer.Tokenize([]byte(item.text))[0].Kind
++	return item
++}
++
+ func samePatternToken(a, b ptok) bool {
+ 	return a.Kind == b.Kind && a.text == b.text
  }
  
  func (e *engine) expandPatternAt(f *frame, name token.Token, m Macro) bool {
@@ -1462,6 +1655,129 @@
 +		n += len(tokens[i].LeadingTrivia) + len(tokens[i].TrailingTrivia)
 +	}
 +	return n
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/redeclaration_test.go
+@@ -0,0 +1,120 @@
++package analysis_test
++
++import (
++	"strings"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++type declarationFiles map[string]string
++
++func (files declarationFiles) Resolve(_, path string, _ bool) ([]byte, string, bool) {
++	s, ok := files[path]
++	return []byte(s), source.FileURI("/project/" + path + ".inc").String(), ok
++}
++
++func TestDeclarationConflicts(t *testing.T) {
++	const root = "#include <one>\n#include <two>\nmain() {}\n"
++	for _, tc := range []struct {
++		name, one, two string
++		want           int
++	}{
++		{"separate enums", "enum A { Value }", "enum B { Value }", 0},
++		{"same enum", "enum A { Value, Value }", "", 1},
++		{"duplicate in second enum", "enum A { Value }", "enum B { Value, Value }", 1},
++		{"constant collision", "const Value=1;", "enum B { Value }", 1},
++		{"same file statics", "static Local; static Local;", "", 1},
++		{"shared globals", "new Shared;", "new Shared;", 1},
++		{"identical functions", "stock Test() {}", "stock Test() {}", 1},
++		{"state implementations", "#define PAIR:%0_%2(%1)=%3; forward %0_%2(%1); public %0_%2(%1) <mode:a> {return (%3);} public %0_%2(%1) <> {return (%3);}\nPAIR:Lib_OnTest(x) = 1;", "public Lib_OnTest(x) <mode:b> {return x;}", 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			for _, compact := range []bool{false, true} {
++				opts := analysis.Options{
++					URI:                  source.FileURI("/project/main.pwn"),
++					Includes:             declarationFiles{"one": tc.one + "\n", "two": tc.two + "\n"},
++					SkipSemantics:        compact,
++					CollectFunctionFacts: !compact,
++				}
++				result := analysis.Analyze([]byte(root), opts)
++				got := 0
++				for _, d := range result.Diagnostics {
++					if d.Code == "pawn-analysis:symbol/redeclared" {
++						got++
++						if d.Primary.File == result.File || len(d.Related) != 1 {
++							t.Errorf("missing included declaration location: %+v", d)
++						}
++					}
++				}
++				if got != tc.want {
++					t.Fatalf("compact=%t: got %d conflicts, want %d: %+v", compact, got, tc.want, result.Diagnostics)
++				}
++			}
++		})
++	}
++}
++
++func TestDeclarationInIncludeAtRootMacroOffset(t *testing.T) {
++	const root = "#define PLACEHOLDER 1\n#include <one>\nmain(){return PLACEHOLDER;}\n"
++	prefix := "new Bad; new "
++	header := prefix + strings.Repeat(" ", strings.LastIndex(root, "PLACEHOLDER")-len(prefix)) + "Bad;\n"
++	result := analysis.Analyze([]byte(root), analysis.Options{URI: source.FileURI("/project/main.pwn"), Includes: declarationFiles{"one": header}})
++	for _, d := range result.Diagnostics {
++		if d.Code == "pawn-analysis:symbol/redeclared" && d.Primary.File != result.File {
++			return
++		}
++	}
++	t.Fatalf("unrelated root macro hid duplicate: %+v", result.Diagnostics)
++}
++
++func TestIncludedStaticReferences(t *testing.T) {
++	files := declarationFiles{"a": "static Local; stock A(){return Local;}\n", "b": "static Local; stock B(){return Local;}\n"}
++	result := analysis.Analyze([]byte("#include <a>\n#include <b>\nmain(){}\n"), analysis.Options{URI: source.FileURI("/project/main.pwn"), Includes: files, RetainExpanded: true, CollectFunctionFacts: true})
++	table := result.ExpandedSymbols
++	for _, d := range result.Diagnostics {
++		if d.Code == "pawn-analysis:symbol/redeclared" {
++			t.Fatal(d)
++		}
++	}
++	seen := map[source.FileID]bool{}
++	for _, ref := range table.References {
++		if ref.Name != "Local" {
++			continue
++		}
++		sym, ok := table.Symbol(ref.Resolved)
++		if !ok || !sym.IsStatic || sym.Span.File != ref.Span.File {
++			t.Fatalf("reference %+v resolved to %+v", ref, sym)
++		}
++		seen[sym.Span.File] = true
++	}
++	if len(seen) != 2 {
++		t.Fatalf("expected two distinct static bindings, got %v", seen)
++	}
++}
++
++func TestLoopInitializerRecoveryKeepsCallsLocal(t *testing.T) {
++	const src = "native Clean();\nmain(){for(new broken || | item) { Clean(); } Clean(); Clean();}\nstock After() {}\n"
++	for _, compact := range []bool{false, true} {
++		result := analysis.Analyze([]byte(src), analysis.Options{URI: source.FileURI("/project/main.pwn"), SkipSemantics: compact, CollectFunctionFacts: !compact})
++		clean, after := 0, 0
++		for _, s := range result.Symbols.Symbols {
++			switch s.Name {
++			case "Clean":
++				clean++
++			case "After":
++				after++
++			}
++		}
++		calls := 0
++		for _, ref := range result.Symbols.References {
++			if ref.Name == "Clean" && ref.IsCall && ref.Resolved != 0 {
++				calls++
++			}
++		}
++		if calls != 3 || clean != 1 || after != 1 || len(result.Diagnostics) == 0 {
++			t.Fatalf("compact=%v: clean=%d after=%d calls=%d diagnostics=%v", compact, clean, after, calls, result.Diagnostics)
++		}
++	}
 +}
 --- a/vendor/github.com/pawnkit/pawn-analysis/sema/sema.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/sema/sema.go
@@ -1593,7 +1909,86 @@
  	"context"
  	"fmt"
  	"strings"
-@@ -494,10 +495,10 @@ func (b *builder) walkFunction(scope ID, n parser.SyntaxNode) {
+@@ -181,7 +182,14 @@ func (b *builder) buildSpanIndexes() {
+ 	}
+ }
+ 
++type staticName struct {
++	file source.FileID
++	name string
++}
++
+ type builder struct {
++	statics          map[staticName]ID
++	enumFields       map[ID]bool
+ 	ctx              context.Context
+ 	cancellable      bool
+ 	cancelled        error
+@@ -240,15 +248,35 @@ func (b *builder) appendSymbol(sym Symbol) ID {
+ func (b *builder) declare(scope ID, sym Symbol) ID {
+ 	sym.Scope = scope
+ 	sc := &b.table.Scopes[scope-1]
+-	if existingID, ok := sc.Names[sym.Name]; ok {
+-		existing, _ := b.table.Symbol(existingID)
+-		id := b.appendSymbol(sym)
+-		if IsTestEntryPoint(sym) {
+-			return id
++	id := b.appendSymbol(sym)
++	if IsTestEntryPoint(sym) {
++		return id
++	}
++	existingID := sc.Names[sym.Name]
++	if sym.IsStatic && sc.Kind == ScopeFile {
++		if b.statics == nil {
++			b.statics = make(map[staticName]ID)
++		}
++		key := staticName{sym.Span.File, sym.Name}
++		if local := b.statics[key]; local != 0 {
++			existingID = local
++		} else {
++			// File statics in separate includes have independent storage.
++			// Keep the first binding for ordinary scope lookup.
++			b.statics[key] = id
++			if previous, ok := b.table.Symbol(existingID); ok && previous.IsStatic && previous.Span.File != sym.Span.File {
++				return id
++			}
+ 		}
++	}
++	if existingID != 0 {
++		existing, _ := b.table.Symbol(existingID)
+ 		if isForwardPair(existing.Kind, sym.Kind) {
+ 			if existing.Kind == KindForward {
+ 				sc.Names[sym.Name] = id
++				if sym.IsStatic && sc.Kind == ScopeFile {
++					b.statics[staticName{sym.Span.File, sym.Name}] = id
++				}
+ 			}
+ 			return id
+ 		}
+@@ -263,10 +291,6 @@ func (b *builder) declare(scope ID, sym Symbol) ID {
+ 		b.table.Diagnostics = append(b.table.Diagnostics, d)
+ 		return id
+ 	}
+-	id := b.appendSymbol(sym)
+-	if IsTestEntryPoint(sym) {
+-		return id
+-	}
+ 	sc.Names[sym.Name] = id
+ 	return id
+ }
+@@ -294,6 +318,11 @@ func (b *builder) resolveFileReferences(fileScope ID) {
+ 				ref.Resolved = file.Names[ref.Name]
+ 			}
+ 		}
++		if len(b.statics) > 0 {
++			if item, ok := b.table.Symbol(ref.Resolved); ok && item.Scope == fileScope && item.IsStatic {
++				ref.Resolved = b.statics[staticName{ref.Span.File, ref.Name}]
++			}
++		}
+ 	}
+ }
+ 
+@@ -494,10 +523,10 @@ func (b *builder) walkFunction(scope ID, n parser.SyntaxNode) {
  	if strings.HasPrefix(name, "operator") {
  		kind = KindOperator
  	}
@@ -1606,7 +2001,7 @@
  	}
  	if selector, ok := n.Field("state"); ok {
  		sym.StateSelector = selector.Text()
-@@ -538,10 +539,10 @@ func normalizeFunctionName(name string) string {
+@@ -538,10 +567,10 @@ func normalizeFunctionName(name string) string {
  	return "operator" + strings.Join(strings.Fields(strings.TrimPrefix(name, "operator")), "")
  }
  
@@ -1619,7 +2014,7 @@
  	}
  	it := params.Children()
  	for it.Next() {
-@@ -552,7 +553,12 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
+@@ -552,7 +581,12 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
  		name, _ := param.Field("name")
  		_, generic := param.Field("generic")
  		if strings.Contains(param.Text(), "...") || generic && name.Text() == "va_args" {
@@ -1633,7 +2028,7 @@
  		}
  		maxArgs++
  		tags = append(tags, extractTag(param))
-@@ -560,7 +566,7 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
+@@ -560,7 +594,7 @@ func functionSignature(n parser.SyntaxNode) (minArgs, maxArgs int, tags []string
  			minArgs++
  		}
  	}
@@ -1642,6 +2037,44 @@
  }
  
  func (b *builder) walkParameter(scope ID, p parser.SyntaxNode) {
+@@ -600,6 +634,12 @@ func (b *builder) walkEnum(scope ID, n parser.SyntaxNode) {
+ 	if !ok {
+ 		return
+ 	}
++	// Fields can share a spelling across different enum declarations.
++	// Keep each symbol and still diagnose repeated names in this enum.
++	if b.enumFields == nil {
++		b.enumFields = make(map[ID]bool)
++	}
++	first := ID(len(b.table.Symbols) + 1)
+ 	it := body.Children()
+ 	for it.Next() {
+ 		if b.pollCancellation() {
+@@ -618,10 +658,20 @@ func (b *builder) walkEnum(scope ID, n parser.SyntaxNode) {
+ 			tag = enumTag
+ 		}
+ 		_, isArray := entry.Field("array")
+-		b.declare(scope, Symbol{
+-			Name: nameNode.Text(), Kind: KindConstant, Tag: tag, IsArray: isArray, IsConst: true,
+-			Span: b.spanOf(nameNode),
+-		})
++		field := Symbol{
++			Name: nameNode.Text(), Kind: KindConstant, Tag: tag, IsArray: isArray, IsConst: true, Span: b.spanOf(nameNode),
++		}
++		names := b.table.Scopes[scope-1].Names
++		previous := names[field.Name]
++		var id ID
++		if previous < first && b.enumFields[previous] {
++			field.Scope = scope
++			id = b.appendSymbol(field)
++			names[field.Name] = id
++		} else {
++			id = b.declare(scope, field)
++		}
++		b.enumFields[id] = true
+ 		if val, ok := entry.Field("value"); ok && b.keepDetails(b.spanOf(entry)) {
+ 			b.walk(scope, val)
+ 		}
 --- a/vendor/github.com/pawnkit/pawn-analysis/symbol/symbol.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/symbol/symbol.go
 @@ -5,6 +5,7 @@ import (
@@ -2310,6 +2743,22 @@
  	lineTable   *sourceinfo.LineTable
  	syntaxIndex *walk.Index
  }
+--- a/vendor/github.com/pawnkit/pawn-parser/declarators.go
++++ b/vendor/github.com/pawnkit/pawn-parser/declarators.go
+@@ -38,7 +38,12 @@ func (p *parser[N, S]) parseVariableDeclarationWithQualifiers(quals []N) N {
+ 
+ func (p *parser[N, S]) parseDeclaratorList() []N {
+ 	return p.parseItemSequence(itemGrammar[N, S]{
+-		parseMode:                 itemParseDeclarator,
++		parseMode: itemParseDeclarator,
++		// A missing semicolon in a loop initializer must not consume
++		// the closing parenthesis and the statements after the loop.
++		stop: func(p *parser[N, S]) bool {
++			return p.at(token.RParen) || p.at(token.RBrace)
++		},
+ 		stopKind:                  token.Semicolon,
+ 		commaSeparated:            true,
+ 		preserveRecoverySemicolon: true,
 --- a/vendor/github.com/pawnkit/pawn-parser/literals.go
 +++ b/vendor/github.com/pawnkit/pawn-parser/literals.go
 @@ -18,7 +18,7 @@ func (p *parser[N, S]) parsePrimary() N {
