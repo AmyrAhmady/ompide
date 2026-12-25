@@ -10,6 +10,11 @@ export function localBuildMatches(
 ) {
   if (record?.schemaVersion !== 1 || record.executableSha256 !== actualHash)
     return false;
+  if (
+    pin.compilerVersion &&
+    record.build?.compilerVersion !== pin.compilerVersion
+  )
+    return false;
   if (actualHash === tool.executableSha256) return true;
   if (reproducible && tool.executableSha256) return false;
   const build = record.build;
@@ -28,6 +33,7 @@ export function localBuildMatches(
 export function buildRecord(pin, goVersion, target = "windows/amd64") {
   return {
     version: pin.version,
+    compilerVersion: pin.compilerVersion,
     sourceCommit: pin.source.commit,
     sourceSha256: pin.source.sha256,
     patchSha256: pin.patch.sha256,

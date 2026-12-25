@@ -64,6 +64,19 @@ test("official release hash remains usable without local build metadata", () => 
   );
 });
 
+test("the server cache tracks the bundled Pawn compiler version", () => {
+  const inputs = { ...pin, compilerVersion: "3.10.11" };
+  const record = {
+    schemaVersion: 1,
+    executableSha256: tool.executableSha256,
+    build: buildRecord(inputs, inputs.goVersion),
+  };
+  const matches = (pin) =>
+    localBuildMatches(record, pin, tool, tool.executableSha256);
+  assert.equal(matches(inputs), true);
+  assert.equal(matches({ ...inputs, compilerVersion: "3.10.12" }), false);
+});
+
 test("source-built Linux receipts require matching source, target and release compiler", () => {
   const hash = "c".repeat(64);
   const linux = { ...tool, executableSha256: null };

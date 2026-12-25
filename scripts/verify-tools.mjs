@@ -397,6 +397,16 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
       "ApplyStyle(Text:0, Other:2)"
     );
     source += "\r\nstock original() { return 1; }\r\nLink:alias->original;\r\n";
+    const [major, minor, build] = versions.pawncc.split(".").map(Number);
+    source += [
+      `#if !defined __PawnBuild || __PawnBuild != ${build} || __Pawn != ${major * 256 + minor}`,
+      "#error Incorrect compiler version constants",
+      "#endif",
+      "#define init[%0] forward init_%0(); public init_%0()",
+      "#define emit%0\\32;%1; Add%0(%1, 1);",
+      "init[fixture] { emit 2; }",
+      "",
+    ].join("\r\n");
     notify("textDocument/didChange", {
       textDocument: { uri, version: ++version },
       contentChanges: [{ text: source }],
@@ -419,11 +429,16 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
       JSON.stringify(diagnostics)
     );
     assert.ok(
-      diagnostics.items.every((item) => item.code !== "parse-error"),
+      diagnostics.items.every(
+        (item) =>
+          item.code !== "parse-error" &&
+          !item.code?.startsWith("pawn-parser:") &&
+          !item.code?.startsWith("pawn-analysis:preprocess/")
+      ),
       JSON.stringify(diagnostics)
     );
     evidence.checks.push(
-      "Completed lint diagnostics accept a textual command alias from an include."
+      "Verified compiler constants, a generated callback, an escaped space and a textual command alias through the language server."
     );
     notify("textDocument/didSave", { textDocument: { uri }, text: source });
     notify("textDocument/didClose", { textDocument: { uri } });

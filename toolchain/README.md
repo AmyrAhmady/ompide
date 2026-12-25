@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.17`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.18`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -158,6 +158,18 @@ produce errors. Macro patterns such as `%0_%1` can split an identifier,
 and `defined` recognizes earlier native and enum declarations in active
 branches. A macro in the entry file can no longer hide a diagnostic at
 the same byte offset in an include.
+
+Version `.18` recognizes keyword macro names and escaped spaces such as
+`\32;` in patterns. The parser uses expansion information to distinguish
+bracketed callback headers from array declarations. It keeps the original
+function body available for diagnostics and navigation.
+
+The server build reads the bundled compiler version from the target's tool
+manifest and derives `__Pawn` and `__PawnBuild` for conditional compilation.
+The `defined` operator uses the open.mp compiler's 63-byte symbol limit.
+Changing the pinned compiler version invalidates the cached server build.
+Selecting an external compiler for a project changes the build executable
+but leaves these language server defaults in place.
 
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
 checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,

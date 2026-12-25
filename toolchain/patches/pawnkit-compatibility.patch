@@ -50,59 +50,6 @@
 +		})
 +	}
 +}
---- a/vendor/github.com/pawnkit/pawn-parser/declarations.go
-+++ b/vendor/github.com/pawnkit/pawn-parser/declarations.go
-@@ -13,6 +13,23 @@
- }
- 
- func (p *parser[N, S]) parseDeclaration() N {
-+	if end, ok := p.arrowMacroEnd(); ok {
-+		return p.parseArrowMacro(end)
-+	}
-+	if end, ok := p.numericMacroHeaderEnd(); ok {
-+		first := p.cur()
-+		last := first
-+		for !p.atEnd() && p.cur().End.Offset <= end {
-+			last = p.advance()
-+		}
-+		header := p.directiveSpan(KindMacroInvocation, first.Start.Offset, end, first.LeadingTrivia, last.TrailingTrivia)
-+		body := p.parseBlock()
-+		node := p.sink.NewNode(KindMacroInvocationBlock, header, body)
-+		p.sink.SetField(node, fieldCondition, header)
-+		p.sink.SetField(node, fieldBody, body)
-+		return node
-+	}
-+
- 	if p.knownMacroInvocationStart() {
- 		return p.parseKnownMacroInvocation()
- 	}
-@@ -243,3 +260,26 @@
- 	}
- 	return name
- }
-+
-+// Literal macro captures can generate a function name (for example, a numeric
-+// packet identifier). This is a macro header, not an ordinary tagged function.
-+func (p *parser[N, S]) numericMacroHeaderEnd() (int, bool) {
-+	if p.curKind() != token.Identifier || p.peekKind(1) != token.Colon || p.peekKind(2) != token.IntLiteral || p.peekKind(3) != token.LParen {
-+		return 0, false
-+	}
-+	depth := 0
-+	for i := 3; ; i++ {
-+		current := p.peek(i)
-+		switch current.Kind {
-+		case token.EOF, token.Semicolon, token.LBrace, token.RBrace:
-+			return 0, false
-+		case token.LParen:
-+			depth++
-+		case token.RParen:
-+			depth--
-+			if depth == 0 {
-+				return current.End.Offset, p.peekKind(i+1) == token.LBrace
-+			}
-+		}
-+	}
-+}
 --- a/vendor/github.com/pawnkit/pawn-parser/statements.go
 +++ b/vendor/github.com/pawnkit/pawn-parser/statements.go
 @@ -54,6 +54,9 @@
@@ -461,15 +408,17 @@
  	Previous             *Result
  	// PreviousEdit is the byte edit that produced the current source.
  	PreviousEdit *preprocess.CompatibleEdit
-@@ -76,6 +77,7 @@ type Result struct {
+@@ -75,7 +76,9 @@ type Result struct {
+ 	directFunctionFacts  map[symbol.ID]sema.FunctionFacts
  	reuseLocalSemantics  bool
  	conditionalMacroEnds map[int]int
++	headerMacroEnds      map[int]int
  	revision             string
 +	rootMacroSpans       []preprocess.ByteRange
  }
  
  // Analyze runs the shared per-file pipeline.
-@@ -129,11 +131,12 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+@@ -129,11 +132,12 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
  	}
  	if err == nil && !reusedPreprocess {
  		pre, err = preprocess.RunContext(ctx, text, preprocess.Options{
@@ -487,7 +436,26 @@
  		})
  	}
  	if reusedPreprocess {
-@@ -314,7 +317,7 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+@@ -170,11 +174,16 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+ 	reusedExpanded := reusableExpanded(pre, opts.Previous)
+ 	caseMacroEnds := originalCaseMacroEnds(pre)
+ 	conditionalMacroEnds := originalConditionalMacroEnds(pre)
+-	originalOptions := parser.ParseOptions{CaseMacroEnds: caseMacroEnds, ConditionalMacroEnds: conditionalMacroEnds}
++	headerMacroEnds := originalHeaderMacroEnds(pre)
++	originalOptions := parser.ParseOptions{
++		CaseMacroEnds: caseMacroEnds, ConditionalMacroEnds: conditionalMacroEnds,
++		HeaderMacroEnds: headerMacroEnds,
++	}
+ 	reusedOriginal := reusableOriginalSyntax(pre, opts.Previous, opts.ReuseCompatibleExpansion || reusedTrivia)
+ 	if reusedOriginal && !reusedPreprocess {
+ 		reusedOriginal = maps.Equal(caseMacroEnds, originalCaseMacroEnds(opts.Previous.Preprocess)) &&
+-			maps.Equal(conditionalMacroEnds, opts.Previous.conditionalMacroEnds)
++			maps.Equal(conditionalMacroEnds, opts.Previous.conditionalMacroEnds) &&
++			maps.Equal(headerMacroEnds, opts.Previous.headerMacroEnds)
+ 	}
+ 	stableOriginalPositions := reusedOriginal
+ 	rebasedOriginal := false
+@@ -314,7 +323,7 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
  		invocations := macroInvocationRanges(pre)
  		table.Diagnostics = removeRawMacroRedeclarations(table.Diagnostics, pre, fileID, invocations)
  		if expandedTable != nil {
@@ -496,7 +464,15 @@
  		}
  	}
  	diagnostics := pre.ToRegistryDiagnostics(registry, fileID)
-@@ -802,6 +805,10 @@ func CompleteContext(ctx context.Context, prepared *Result, opts Options) (*Resu
+@@ -347,6 +356,7 @@ func AnalyzeContext(ctx context.Context, text []byte, opts Options) (*Result, er
+ 		Declarations: declarations, Symbols: table, ExpandedSymbols: expandedTable,
+ 		Diagnostics: diagnostics, baseDiagnostics: diagnostics,
+ 		conditionalMacroEnds: conditionalMacroEnds,
++		headerMacroEnds:      headerMacroEnds,
+ 		reuseLocalSemantics: (localCandidate || reusedTrivia) && stableOriginalPositions && opts.Previous != nil &&
+ 			table == opts.Previous.Symbols,
+ 		revision: opts.Revision,
+@@ -802,6 +812,10 @@ func CompleteContext(ctx context.Context, prepared *Result, opts Options) (*Resu
  	}
  	stage = beginStage(opts.Trace, StageSemanticTags)
  	resolver.declarationTags = expandedDeclarationTags(ctx, prepared)
@@ -507,7 +483,17 @@
  	tagDiagnostics, tagCache, reusedTags, err := sema.CheckTagsCachedIndexedContext(
  		ctx,
  		prepared.Parse.Syntax(), prepared.Symbols, resolver, previousTags, opts.Revision, prepared.Declarations,
-@@ -1040,12 +1047,12 @@ func hasRedeclarationDiagnostics(table *symbol.Table) bool {
+@@ -842,7 +856,8 @@ func CompleteContext(ctx context.Context, prepared *Result, opts Options) (*Resu
+ 	semantics.Diagnostics = append(semantics.Diagnostics, orderDiagnostics...)
+ 	var previousFlow *sema.FlowCache
+ 	if reusableDeclarations(prepared, opts.Previous) &&
+-		maps.Equal(prepared.conditionalMacroEnds, opts.Previous.conditionalMacroEnds) {
++		maps.Equal(prepared.conditionalMacroEnds, opts.Previous.conditionalMacroEnds) &&
++		maps.Equal(prepared.headerMacroEnds, opts.Previous.headerMacroEnds) {
+ 		previousFlow = opts.Previous.flowCache
+ 	}
+ 	var cachedConstants map[symbol.ID]sema.Constant
+@@ -1040,12 +1055,12 @@ func hasRedeclarationDiagnostics(table *symbol.Table) bool {
  }
  
  func removeMacroDeclarationDiagnostics(
@@ -522,7 +508,7 @@
  			result = append(result, item)
  		}
  	}
-@@ -1154,6 +1161,8 @@ type nameResolver struct {
+@@ -1154,6 +1169,8 @@ type nameResolver struct {
  	symbols         *symbol.Table
  	globalNames     map[string]symbol.ID
  	declarationTags map[source.Span]string
@@ -531,7 +517,7 @@
  	next            sema.Resolver
  }
  
-@@ -1191,7 +1200,8 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
+@@ -1191,7 +1208,8 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
  	}
  	if item, ok := r.global(name); ok && item.Kind.IsCallable() {
  		return sema.Callable{
@@ -541,7 +527,7 @@
  		}, true
  	}
  	if next, ok := r.next.(sema.CallableResolver); ok {
-@@ -1201,9 +1211,21 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
+@@ -1201,9 +1219,21 @@ func (r nameResolver) ResolveCallable(name string) (sema.Callable, bool) {
  }
  
  func (r nameResolver) ResolveTag(tag string) string {
@@ -699,6 +685,124 @@
 +	cancel()
 +	if _, err := analysis.IndexSourceContext(ctx, text, opts); !errors.Is(err, context.Canceled) {
 +		t.Fatalf("cancel: %v", err)
++	}
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/header_macros.go
+@@ -0,0 +1,52 @@
++package analysis
++
++import (
++	"sort"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	"github.com/pawnkit/pawn-parser/token"
++)
++
++// A bracketed macro can generate a forward and a function header. The
++// original parser would otherwise consume the opening brace as part of an
++// array declaration. Require an actual expansion ending in a parameter list.
++func originalHeaderMacroEnds(pre *preprocess.Result) map[int]int {
++	if pre.Truncated {
++		return nil
++	}
++	var ends map[int]int
++	original, expanded := pre.OriginalTokens, pre.ExpandedTokens
++	for _, inv := range pre.MacroInvocations {
++		start, end := inv.Range.Start, inv.Range.End
++		if inv.File != 0 || inv.Expansion.Start >= inv.Expansion.End || end <= start || end > len(pre.Source) || pre.Source[end-1] != ']' {
++			continue
++		}
++		next := sort.Search(len(original), func(i int) bool { return original[i].Start.Offset >= end })
++		if next >= len(original) || original[next].Kind != token.LBrace {
++			continue
++		}
++		last := sort.Search(len(expanded), func(i int) bool { return expanded[i].Start.Offset >= inv.Expansion.End }) - 1
++		if last < 0 || expanded[last].Kind != token.RParen {
++			continue
++		}
++		depth := 1
++		for i := last - 1; i > 0 && expanded[i].Start.Offset >= inv.Expansion.Start; i-- {
++			switch expanded[i].Kind {
++			case token.RParen:
++				depth++
++			case token.LParen:
++				depth--
++			}
++			if depth == 0 {
++				if expanded[i-1].Start.Offset >= inv.Expansion.Start && expanded[i-1].Kind == token.Identifier {
++					if ends == nil {
++						ends = make(map[int]int)
++					}
++					ends[start] = end
++				}
++				break
++			}
++		}
++	}
++	return ends
++}
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/header_macros_test.go
+@@ -0,0 +1,60 @@
++package analysis_test
++
++import (
++	"context"
++	"strings"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++func TestGeneratedHeaderAndStatement(t *testing.T) {
++	opts := analysis.Options{
++		URI: source.FileURI("/project/main.pwn"),
++		Includes: declarationFiles{"api": `#define init[%0] forward start_%0(); public start_%0()
++#define emit%0\32;%1; Send%0(%1);
++native Send(value);
++`}, RetainExpanded: true}
++	const src = "#include <api>\nmain(){emit 1;}\ninit[gm]\n{ emit 2; }\nstock After(){}\n"
++	result := analysis.Analyze([]byte(src), opts)
++	if len(result.Diagnostics) > 0 {
++		t.Fatal(result.Diagnostics)
++	}
++	indexed, err := analysis.IndexSourceContext(context.Background(), []byte(src), opts)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, ok := indexed.Symbols.Lookup(1, "After"); !ok {
++		t.Fatal("missing indexed function after macro body")
++	}
++	var generated, after bool
++	for _, s := range result.ExpandedSymbols.Symbols {
++		if s.Name == "start_gm" {
++			generated = true
++		}
++		if s.Name == "After" {
++			after = true
++		}
++	}
++	if !generated || !after {
++		t.Fatalf("generated=%v after=%v", generated, after)
++	}
++	for _, bad := range []string{
++		strings.Replace(src, "init[gm]", "other[gm]", 1),
++		strings.Replace(src, "emit 2;", "new = ;", 1),
++		strings.Replace(src, "emit 1;", "emit 1", 1),
++		"#define broken%0\\32;%1; new = %1;\nmain(){broken 1;}\n",
++	} {
++		broken := analysis.Analyze([]byte(bad), opts)
++		found := false
++		for _, d := range broken.Diagnostics {
++			if strings.HasPrefix(d.Code, "pawn-parser:") {
++				found = true
++			}
++		}
++		if !found {
++			t.Errorf("missing syntax diagnostic for %s", bad)
++		}
 +	}
 +}
 --- /dev/null
@@ -924,6 +1028,33 @@
  }
  
  func (e *engine) handleDirectiveLine(f *frame) {
+@@ -94,7 +95,7 @@ func (e *engine) handleDirectiveLine(f *frame) {
+ }
+ 
+ func (e *engine) handleDefine(f *frame, hash token.Token) {
+-	if !f.at(token.Identifier) {
++	if endsLine(f.toks[f.pos-1]) || !macroNameKind(f.cur().Kind) {
+ 		if !endsLine(f.toks[f.pos-1]) {
+ 			e.collectRestOfLine(f)
+ 		}
+@@ -164,7 +165,7 @@ func (e *engine) handleDefine(f *frame, hash token.Token) {
+ 			m.Kind = MacroFunctionLike
+ 		}
+ 		m.pattern.spelling = string(f.source[nameTok.Start.Offset:end])
+-		m.pattern.tokens = toPtoks(f.source, f.toks[patternStart:f.pos], f.fileIndex)
++		m.pattern.tokens = patternTokens(toPtoks(f.source, f.toks[patternStart:f.pos], f.fileIndex))
+ 		m.ParamSlots = make(map[int]int)
+ 		m.ParamCount = 0
+ 		for _, item := range m.pattern.tokens {
+@@ -246,7 +247,7 @@ func macroEqual(a, b Macro) bool {
+ }
+ 
+ func (e *engine) handleUndef(f *frame, hash token.Token, lineEnded bool) {
+-	if lineEnded || !f.at(token.Identifier) {
++	if lineEnded || !macroNameKind(f.cur().Kind) {
+ 		if !lineEnded {
+ 			e.collectRestOfLine(f)
+ 		}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/engine.go
 @@ -29,6 +29,12 @@ type Options struct {
@@ -1037,6 +1168,15 @@
  	"github.com/pawnkit/pawn-parser/token"
  	"github.com/pawnkit/pawnkit-core/diagnostic"
  )
+@@ -10,7 +12,7 @@ func (e *engine) emitActive(f *frame) {
+ 	if !f.currentActive() {
+ 		return
+ 	}
+-	if tok.Kind == token.Identifier {
++	if macroNameKind(tok.Kind) {
+ 		name := tok.Text(f.source)
+ 		if m, ok := e.macros.lookup(name); ok {
+ 			if m.pattern != nil {
 @@ -21,7 +23,7 @@ func (e *engine) emitActive(f *frame) {
  			}
  			switch m.Kind {
@@ -1181,11 +1321,11 @@
  			continue
  		}
 -		if t.Kind == token.Identifier && !hide[t.text] {
-+		if t.Kind == token.Identifier && !cursor.hides(t.text) {
++		if macroNameKind(t.Kind) && !cursor.hides(t.text) {
  			if m, ok := e.macros.lookup(t.text); ok {
  				if m.pattern != nil {
 -					args, consumed, matched := matchPattern(m, func(index int) (ptok, bool) {
-+					args, consumed, matched := e.matchPattern(m, func(index int) (ptok, bool) {
++					args, consumed, matched := e.matchPattern(m, t.End.Offset, func(index int) (ptok, bool) {
  						return cursor.peek(index, true)
 -					}, e.pollCancellation)
 +					})
@@ -1256,7 +1396,26 @@
  }
  
  func (p *exprEval) atEnd() bool { return p.pos >= len(p.toks) }
-@@ -286,7 +287,7 @@ func (p *exprEval) parseDefined() int64 {
+@@ -274,11 +275,17 @@ func (p *exprEval) parseDefined() int64 {
+ 		paren = true
+ 		p.advance()
+ 	}
+-	if !p.at(token.Identifier) {
++	if !macroNameKind(p.cur().Kind) {
+ 		p.fail()
+ 		return 0
+ 	}
+ 	name := p.advance().text
++	// The open.mp compiler reads defined's operand as a symbol (63
++	// significant bytes). Ordinary textual macro matching uses all bytes.
++	const maxSymbolBytes = 63
++	if len(name) > maxSymbolBytes {
++		name = name[:maxSymbolBytes]
++	}
+ 	if paren {
+ 		if !p.at(token.RParen) {
+ 			p.fail()
+@@ -286,7 +293,7 @@ func (p *exprEval) parseDefined() int64 {
  		}
  		p.advance()
  	}
@@ -1281,6 +1440,70 @@
 +			e.files = append(e.files, info)
  			inc.ChildFile = childIndex
  			inc.HasChildFile = true
+ 
+--- /dev/null
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/keyword_patterns_test.go
+@@ -0,0 +1,47 @@
++package preprocess
++
++import (
++	"strings"
++	"testing"
++)
++
++func TestKeywordPatternsAndEscapedSpaces(t *testing.T) {
++	const definitions = `#define return%0\32;async%1\32;%2; return%0 Wrap%1(%2);
++#define new%0|||%1||| %1(%0)
++#define send\32;%0; Send(%0);
++#define emit%0\32;%1; output%0(%1);
++`
++	for _, tc := range []struct{ input, want string }{
++		{"return async 1;", "return Wrap(1);"},
++		{"return async_more 4;", "return async_more 4;"},
++		{"return 1;", "return 1;"},
++		{"new item;", "new item;"},
++		{"new x|||Read|||", "Read(x)"},
++		{"send 2;", "Send(2);"},
++		{"emit 1;", "output(1);"},
++		{"emit (1 + F(2));", "output((1+F(2)));"},
++		{"emit(1);", "emit(1);"},
++		{"#define NEST emit 5;\nNEST", "output(5);"},
++		{"#if defined return && defined(new)\nnew x;\n#endif\n#undef return\nreturn async 1;", "new x;return async 1;"},
++	} {
++		t.Run(tc.input, func(t *testing.T) {
++			result := Run([]byte(definitions+tc.input+"\n"), Options{})
++			if len(result.Diagnostics) != 0 {
++				t.Fatal(result.Diagnostics)
++			}
++			got := strings.Join(strings.Fields(string(result.ExpandedSource)), "")
++			if got != strings.ReplaceAll(tc.want, " ", "") {
++				t.Fatalf("expansion %q, want %q", got, tc.want)
++			}
++		})
++	}
++}
++
++func TestDefinedUsesSymbolLength(t *testing.T) {
++	name := strings.Repeat("x", 63)
++	src := "#define " + name + " 1\n#if defined " + name + "@\nnew ok;\n#else\n#error missing long symbol\n#endif\n" + name + "@\n"
++	result := Run([]byte(src), Options{})
++	if len(result.Diagnostics) != 0 || !strings.Contains(string(result.ExpandedSource), name+"@") {
++		t.Fatalf("got %s, %v", result.ExpandedSource, result.Diagnostics)
++	}
++}
+--- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/macro.go
++++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/macro.go
+@@ -6,6 +6,11 @@ import (
+ 	"github.com/pawnkit/pawn-parser/token"
+ )
+ 
++// Macro expansion precedes keyword recognition in Pawn.
++func macroNameKind(kind token.Kind) bool {
++	return kind == token.Identifier || (kind >= token.KwPublic && kind <= token.KwNull)
++}
++
+ // MacroKind distinguishes object-like from function-like macros.
+ type MacroKind uint8
  
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/output.go
@@ -1455,17 +1678,45 @@
 +}
 --- a/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
 +++ b/vendor/github.com/pawnkit/pawn-analysis/preprocess/pattern.go
-@@ -10,11 +10,15 @@ import (
+@@ -7,14 +7,43 @@ import (
+ 	"github.com/pawnkit/pawn-parser/token"
+ )
+ 
++// A decimal escape for a space in a pattern matches the gap between
++// tokens. Fold it before matching so its semicolon cannot end a capture.
++func patternTokens(tokens []ptok) []ptok {
++	out := tokens[:0]
++	for len(tokens) > 0 {
++		t := tokens[0]
++		if len(tokens) >= 3 && t.text == "\\" && tokens[1].text == "32" && tokens[2].Kind == token.Semicolon {
++			t.Kind = token.Whitespace
++			t.text = " "
++			t.End = tokens[2].End
++			tokens = tokens[2:]
++		}
++		out = append(out, t)
++		tokens = tokens[1:]
++	}
++	return out
++}
++
  // matchPattern works on token accessors so scanning an invocation never copies
  // the remaining file. Captures stop at their next literal delimiter, with nested
  // groups and quoted tokens kept intact. Failed matches consume no source.
 -func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([][]ptok, int, bool) {
 +// Captures borrow the engine's scratch space until the next match. Both
 +// callers substitute them into independent tokens before recursive expansion.
-+func (e *engine) matchPattern(m Macro, at func(int) (ptok, bool)) ([][]ptok, int, bool) {
++func (e *engine) matchPattern(m Macro, prefixEnd int, at func(int) (ptok, bool)) ([][]ptok, int, bool) {
 +	e.captures = e.captures[:0]
  	args := make([][]ptok, m.ParamCount)
  	position := 0
++	gapBefore := func(pos int, item ptok) bool {
++		if pos == 0 {
++			return item.Start.Offset > prefixEnd
++		}
++		prior, ok := at(pos - 1)
++		return ok && item.Start.Offset > prior.End.Offset
++	}
 +	var suffix ptok
  	for index := 0; index < len(m.pattern.tokens); index++ {
 -		if cancelled() {
@@ -1473,7 +1724,7 @@
  			return nil, 0, false
  		}
  		pattern := m.pattern.tokens[index]
-@@ -23,19 +27,35 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+@@ -23,19 +52,38 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
  				return nil, 0, false
  			}
  			delimiter := m.pattern.tokens[index+1]
@@ -1491,6 +1742,9 @@
  				}
 +				if suffix.text != "" {
 +					item, suffix = suffix, ptok{}
++				}
++				if len(stack) == 0 && delimiter.Kind == token.Whitespace && gapBefore(position, item) {
++					break
 +				}
  				if len(stack) == 0 && samePatternToken(item, delimiter) {
  					break
@@ -1511,7 +1765,7 @@
  				switch item.Kind {
  				case token.LParen:
  					stack = append(stack, token.RParen)
-@@ -49,10 +69,11 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
+@@ -49,13 +97,21 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
  					}
  					stack = stack[:len(stack)-1]
  				}
@@ -1525,7 +1779,17 @@
  			continue
  		}
  		item, ok := at(position)
-@@ -64,18 +85,29 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
++		if pattern.Kind == token.Whitespace {
++			// Consume only the gap, leaving the following token.
++			if !ok || !gapBefore(position, item) || index+1 == len(m.pattern.tokens) {
++				return nil, 0, false
++			}
++			continue
++		}
+ 		if !ok || !samePatternToken(item, pattern) {
+ 			return nil, 0, false
+ 		}
+@@ -64,18 +120,29 @@ func matchPattern(m Macro, at func(int) (ptok, bool), cancelled func() bool) ([]
  	return args, position, true
  }
  
@@ -1546,7 +1810,7 @@
  
  func (e *engine) expandPatternAt(f *frame, name token.Token, m Macro) bool {
 -	args, consumed, ok := matchPattern(m, func(index int) (ptok, bool) {
-+	args, consumed, ok := e.matchPattern(m, func(index int) (ptok, bool) {
++	args, consumed, ok := e.matchPattern(m, name.End.Offset, func(index int) (ptok, bool) {
  		at := f.pos + index
  		if at >= len(f.toks) || endsLine(f.toks[at-1]) {
  			return ptok{}, false
@@ -1860,7 +2124,7 @@
  	value, valueOK := node.Field("initializer")
 --- /dev/null
 +++ b/vendor/github.com/pawnkit/pawn-analysis/source_index.go
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,42 @@
 +package analysis
 +
 +import (
@@ -1886,7 +2150,11 @@
 +		return nil, err
 +	}
 +	parsed, err := parser.ParseTokensCompactContextWithRetention(ctx, text, pre.OriginalTokens, pre.OriginalCompactTokens, pre.OriginalTrivia,
-+		parser.ParseOptions{CaseMacroEnds: originalCaseMacroEnds(pre), ConditionalMacroEnds: originalConditionalMacroEnds(pre)})
++		parser.ParseOptions{
++			CaseMacroEnds:        originalCaseMacroEnds(pre),
++			ConditionalMacroEnds: originalConditionalMacroEnds(pre),
++			HeaderMacroEnds:      originalHeaderMacroEnds(pre),
++		})
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2743,6 +3011,73 @@
  	lineTable   *sourceinfo.LineTable
  	syntaxIndex *walk.Index
  }
+--- a/vendor/github.com/pawnkit/pawn-parser/compact.go
++++ b/vendor/github.com/pawnkit/pawn-parser/compact.go
+@@ -270,6 +270,7 @@ func parseCompactContext(
+ 		source: source, toks: toks, sink: sink, ctx: parserContext,
+ 		caseMacroEnds:        options.CaseMacroEnds,
+ 		conditionalMacroEnds: options.ConditionalMacroEnds,
++		headerMacroEnds:      options.HeaderMacroEnds,
+ 	}
+ 	root := p.parseSourceFile()
+ 	p.buildDiagnosticCoverage()
+--- a/vendor/github.com/pawnkit/pawn-parser/declarations.go
++++ b/vendor/github.com/pawnkit/pawn-parser/declarations.go
+@@ -13,6 +13,27 @@ func isKeywordToken(k token.Kind) bool {
+ }
+ 
+ func (p *parser[N, S]) parseDeclaration() N {
++	if end, ok := p.arrowMacroEnd(); ok {
++		return p.parseArrowMacro(end)
++	}
++	end, ok := p.headerMacroEnds[p.cur().Start.Offset]
++	if !ok {
++		end, ok = p.numericMacroHeaderEnd()
++	}
++	if ok && end >= p.cur().End.Offset {
++		first := p.cur()
++		last := first
++		for !p.atEnd() && p.cur().End.Offset <= end {
++			last = p.advance()
++		}
++		header := p.directiveSpan(KindMacroInvocation, first.Start.Offset, end, first.LeadingTrivia, last.TrailingTrivia)
++		body := p.parseBlock()
++		node := p.sink.NewNode(KindMacroInvocationBlock, header, body)
++		p.sink.SetField(node, fieldCondition, header)
++		p.sink.SetField(node, fieldBody, body)
++		return node
++	}
++
+ 	if p.knownMacroInvocationStart() {
+ 		return p.parseKnownMacroInvocation()
+ 	}
+@@ -243,3 +264,26 @@ func (p *parser[N, S]) parseFunctionName() N {
+ 	}
+ 	return name
+ }
++
++// Literal macro captures can generate a function name (for example, a numeric
++// packet identifier). This is a macro header, not an ordinary tagged function.
++func (p *parser[N, S]) numericMacroHeaderEnd() (int, bool) {
++	if p.curKind() != token.Identifier || p.peekKind(1) != token.Colon || p.peekKind(2) != token.IntLiteral || p.peekKind(3) != token.LParen {
++		return 0, false
++	}
++	depth := 0
++	for i := 3; ; i++ {
++		current := p.peek(i)
++		switch current.Kind {
++		case token.EOF, token.Semicolon, token.LBrace, token.RBrace:
++			return 0, false
++		case token.LParen:
++			depth++
++		case token.RParen:
++			depth--
++			if depth == 0 {
++				return current.End.Offset, p.peekKind(i+1) == token.LBrace
++			}
++		}
++	}
++}
 --- a/vendor/github.com/pawnkit/pawn-parser/declarators.go
 +++ b/vendor/github.com/pawnkit/pawn-parser/declarators.go
 @@ -38,7 +38,12 @@ func (p *parser[N, S]) parseVariableDeclarationWithQualifiers(quals []N) N {
@@ -2828,3 +3163,50 @@
 +	}
 +	t.Fatal("missing function after numeric stringization")
 +}
+--- a/vendor/github.com/pawnkit/pawn-parser/parser.go
++++ b/vendor/github.com/pawnkit/pawn-parser/parser.go
+@@ -44,6 +44,9 @@ type ParseOptions struct {
+ 	// ConditionalMacroEnds maps source spans of macro prefixes that
+ 	// expand to an if header and leave its controlled statement in the source.
+ 	ConditionalMacroEnds map[int]int
++	// HeaderMacroEnds identifies bracketed invocations that generate a
++	// function header and leave the body in the original source.
++	HeaderMacroEnds map[int]int
+ }
+ 
+ // ParseWithOptions parses source with retention options.
+@@ -75,6 +78,7 @@ func parseTokens(source []byte, toks []token.Token, options ParseOptions) *File
+ 	p := newPointerParser(source, toks, nil)
+ 	p.caseMacroEnds = options.CaseMacroEnds
+ 	p.conditionalMacroEnds = options.ConditionalMacroEnds
++	p.headerMacroEnds = options.HeaderMacroEnds
+ 	root := p.parseSourceFile()
+ 	p.buildDiagnosticCoverage()
+ 	p.ensureErrorDiagnostics(root)
+@@ -129,6 +133,7 @@ type parser[N comparable, S nodeSink[N]] struct {
+ 	declarationMacros    map[string]struct{}
+ 	caseMacroEnds        map[int]int
+ 	conditionalMacroEnds map[int]int
++	headerMacroEnds      map[int]int
+ 
+ 	sink S
+ 
+@@ -640,7 +645,7 @@ func (p *parser[N, S]) buildDiagnosticCoverage() {
+ 
+ func (p *parser[N, S]) tokenAtOffset(offset int) token.Token {
+ 	idx := sort.Search(p.toks.len(), func(i int) bool {
+-		return p.toks.endOffset(i) >= offset
++		return p.toks.endOffset(i) > offset
+ 	})
+ 	if idx < p.toks.len() {
+ 		return p.toks.at(idx)
+--- a/vendor/github.com/pawnkit/pawn-parser/reparse.go
++++ b/vendor/github.com/pawnkit/pawn-parser/reparse.go
+@@ -52,6 +52,7 @@ func ReparseCompactDeclarationWithOptions(
+ 		DiscardTrivia:        true,
+ 		CaseMacroEnds:        rebaseMacroEnds(options.CaseMacroEnds, currentRange),
+ 		ConditionalMacroEnds: rebaseMacroEnds(options.ConditionalMacroEnds, currentRange),
++		HeaderMacroEnds:      rebaseMacroEnds(options.HeaderMacroEnds, currentRange),
+ 	}
+ 	fragment := ParseCompact(source[currentRange.Start:currentRange.End], fragmentOptions)
+ 	fragmentIndex := BuildDeclarationIndex(fragment)

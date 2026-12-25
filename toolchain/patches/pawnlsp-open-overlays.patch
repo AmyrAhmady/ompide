@@ -150,6 +150,69 @@ index 8eda3a8..9bde02e 100644
  		"color": lspColor{
  			Red: float64((value>>16)&0xff) / 255, Green: float64((value>>8)&0xff) / 255,
  			Blue: float64(value&0xff) / 255, Alpha: float64(alpha) / 255,
+diff --git a/lsp/compiler_constants.go b/lsp/compiler_constants.go
+new file mode 100644
+index 0000000..1068701
+--- /dev/null
++++ b/lsp/compiler_constants.go
+@@ -0,0 +1,28 @@
++package lsp
++
++import (
++	"strconv"
++	"strings"
++)
++
++// The bundled compiler version is supplied by the release build. Standalone
++// builds without a known compiler must not claim any specific feature level.
++var compilerVersion string
++var compilerPredefined = compilerConstants(compilerVersion)
++
++func compilerConstants(version string) map[string]string {
++	parts := strings.Split(version, ".")
++	if len(parts) != 3 {
++		return nil
++	}
++	major, majorErr := strconv.ParseUint(parts[0], 10, 8)
++	minor, minorErr := strconv.ParseUint(parts[1], 10, 8)
++	build, buildErr := strconv.ParseUint(parts[2], 10, 32)
++	if majorErr != nil || minorErr != nil || buildErr != nil {
++		return nil
++	}
++	return map[string]string{
++		"__Pawn":      strconv.FormatUint(major<<8|minor, 10),
++		"__PawnBuild": strconv.FormatUint(build, 10),
++	}
++}
+diff --git a/lsp/compiler_constants_test.go b/lsp/compiler_constants_test.go
+new file mode 100644
+index 0000000..4c82641
+--- /dev/null
++++ b/lsp/compiler_constants_test.go
+@@ -0,0 +1,23 @@
++package lsp
++
++import (
++	"testing"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++)
++
++func TestCompilerConstants(t *testing.T) {
++	for _, version := range []string{"", "3.10", "invalid", "3.256.4", "3.10.bad"} {
++		if compilerConstants(version) != nil {
++			t.Fatalf("invalid compiler %q exposed constants", version)
++		}
++	}
++	const src = `#if !defined __PawnBuild || __PawnBuild != 12 || __Pawn != 0x030B
++#error incorrect compiler feature level
++#endif
++`
++	result := preprocess.Run([]byte(src), preprocess.Options{Predefined: compilerConstants("3.11.12")})
++	if len(result.Diagnostics) != 0 {
++		t.Fatal(result.Diagnostics)
++	}
++}
 diff --git a/lsp/completion.go b/lsp/completion.go
 index 0fc50df..b385053 100644
 --- a/lsp/completion.go
@@ -1558,10 +1621,10 @@ index 0000000..c4f2621
 +}
 diff --git a/lsp/navigation_cache.go b/lsp/navigation_cache.go
 new file mode 100644
-index 0000000..588b7a1
+index 0000000..15d8138
 --- /dev/null
 +++ b/lsp/navigation_cache.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,196 @@
 +package lsp
 +
 +import (
@@ -1671,7 +1734,8 @@ index 0000000..588b7a1
 +		}
 +		program = &navigationProgram{}
 +		result, err := analysis.IndexSourceContext(ctx, text, analysis.Options{
-+			URI: uri, Includes: navigationRecorder{pass: p, program: program},
++			Predefined: compilerPredefined,
++			URI:        uri, Includes: navigationRecorder{pass: p, program: program},
 +			TokenCache: tokens, MaxOutputTokens: analysisOutputTokenLimit,
 +		})
 +		if err != nil {
@@ -2257,7 +2321,7 @@ index 0e2aae6..9b1aa00 100644
  				continue
  			}
 diff --git a/lsp/server.go b/lsp/server.go
-index 91bf675..250ee27 100644
+index 91bf675..103b0d0 100644
 --- a/lsp/server.go
 +++ b/lsp/server.go
 @@ -79,34 +79,40 @@ type publishQueue struct {
@@ -2600,7 +2664,7 @@ index 91bf675..250ee27 100644
  		defer cancel()
  		for current := request; current != nil; {
  			s.runPublish(current)
-@@ -959,26 +1058,24 @@ func (s *server) runPublish(request *publishRequest) {
+@@ -959,26 +1058,25 @@ func (s *server) runPublish(request *publishRequest) {
  	}
  }
  
@@ -2628,7 +2692,8 @@ index 91bf675..250ee27 100644
  	if shared == nil && analysisErr == nil {
  		shared, analysisErr = snapshot.Analyze(ctx, coresource.URI(doc.URI), analysis.Options{
 -			URI: coresource.URI(doc.URI), Includes: doc.Includes, Names: doc.Names, RetainExpanded: true,
-+			URI: coresource.URI(doc.URI), Includes: s.openIncludes(doc), Names: doc.Names, RetainExpanded: true,
++			Predefined: compilerPredefined,
++			URI:        coresource.URI(doc.URI), Includes: s.openIncludes(doc), Names: doc.Names, RetainExpanded: true,
  			MaxOutputTokens:          analysisOutputTokenLimit,
  			Revision:                 fmt.Sprintf("%s:%T:%T:%d", doc.Path, doc.Includes, doc.Names, doc.Revision),
 -			TokenCache:               s.tokenCache,
@@ -2639,7 +2704,7 @@ index 91bf675..250ee27 100644
  		})
  	}
  	if analysisErr != nil {
-@@ -988,12 +1085,28 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
+@@ -988,12 +1086,28 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
  		return ctx.Err()
  	}
  	doc.Analysis = shared
@@ -2669,7 +2734,7 @@ index 91bf675..250ee27 100644
  	if ctx.Err() != nil {
  		return ctx.Err()
  	}
-@@ -1111,8 +1224,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
+@@ -1111,8 +1225,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
  	doc := s.readyDocument(params.TextDocument.URI)
  	items := make([]map[string]any, 0)
  	if doc != nil && doc.Analysis != nil && doc.Analysis.Symbols != nil {
@@ -2680,7 +2745,7 @@ index 91bf675..250ee27 100644
  			items = append(items, map[string]any{
  				"name": item.Name, "kind": symbolKind(item.Kind),
  				"range": rng, "selectionRange": rng,
-@@ -1179,7 +1293,7 @@ func (s *server) definition(id, raw json.RawMessage) error {
+@@ -1179,7 +1294,7 @@ func (s *server) definition(id, raw json.RawMessage) error {
  				break
  			}
  			if _, span, found := localDeclarationSource(doc.Analysis, decl); found {
@@ -2689,7 +2754,7 @@ index 91bf675..250ee27 100644
  			}
  		}
  	}
-@@ -1821,6 +1935,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1821,6 +1936,7 @@ func (s *server) references(id, raw json.RawMessage) error {
  		}
  		_, api := apiEntry(doc.Names, name)
  		if hasDeclaration || api {
@@ -2697,7 +2762,7 @@ index 91bf675..250ee27 100644
  			locations := make([]map[string]any, 0, len(occurrences))
  			for _, occurrence := range occurrences {
  				if occurrence.declaration && !params.Context.IncludeDeclaration {
-@@ -1828,7 +1943,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1828,7 +1944,7 @@ func (s *server) references(id, raw json.RawMessage) error {
  				}
  				locations = append(locations, map[string]any{
  					"uri":   occurrence.uri.String(),
@@ -2706,7 +2771,7 @@ index 91bf675..250ee27 100644
  				})
  			}
  			return s.respond(id, locations)
-@@ -1837,23 +1952,24 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1837,23 +1953,24 @@ func (s *server) references(id, raw json.RawMessage) error {
  	if !ok {
  		return s.respond(id, []any{})
  	}
@@ -2735,7 +2800,7 @@ index 91bf675..250ee27 100644
  	}
  }
  
-@@ -2029,12 +2145,12 @@ func diagnosticRange(source []byte, finding diagnostic.Diagnostic) lspRange {
+@@ -2029,12 +2146,12 @@ func diagnosticRange(source []byte, finding diagnostic.Diagnostic) lspRange {
  }
  
  func offsetRange(source []byte, start, end int) lspRange {
@@ -2750,7 +2815,7 @@ index 91bf675..250ee27 100644
  	return offsetPositionWithIndex(index, offset)
  }
  
-@@ -2043,13 +2159,9 @@ func offsetRangeWithIndex(index *coresource.LineIndex, start, end int) lspRange
+@@ -2043,13 +2160,9 @@ func offsetRangeWithIndex(index *coresource.LineIndex, start, end int) lspRange
  }
  
  func offsetPositionWithIndex(index *coresource.LineIndex, offset int) position {
@@ -2767,7 +2832,7 @@ index 91bf675..250ee27 100644
  	for offset > 0 && !index.ValidOffset(coresource.Offset(offset)) {
  		offset--
  	}
-@@ -2169,3 +2281,11 @@ func (s *server) write(value any) error {
+@@ -2169,3 +2282,11 @@ func (s *server) write(value any) error {
  	_, err = s.out.Write(body)
  	return err
  }
@@ -2919,7 +2984,7 @@ index 6a1296c..c97a8c6 100644
  		for _, occurrence := range occurrences {
  			if occurrence.declaration {
 diff --git a/lsp/workspace.go b/lsp/workspace.go
-index f834c01..114bc7d 100644
+index f834c01..7018eef 100644
 --- a/lsp/workspace.go
 +++ b/lsp/workspace.go
 @@ -2,6 +2,7 @@ package lsp
@@ -3109,7 +3174,7 @@ index f834c01..114bc7d 100644
  	}
  	selected := paths[:0]
  	for _, path := range paths {
-@@ -218,25 +239,46 @@ func analyzeWorkspaceFiles(
+@@ -218,25 +239,47 @@ func analyzeWorkspaceFiles(
  	paths = selected
  	sort.Strings(paths)
  	snapshot := query.New()
@@ -3143,7 +3208,9 @@ index f834c01..114bc7d 100644
 +		return navigation, pass.next, nil
  	}
  	workspace, err := snapshot.AnalyzeWorkspace(ctx, analysis.Options{
- 		Includes: includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
+-		Includes: includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
++		Predefined: compilerPredefined,
++		Includes:   includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
  		TokenCache: tokenCache, SkipSemantics: true,
  	})
  	if err != nil {
@@ -3160,7 +3227,7 @@ index f834c01..114bc7d 100644
  }
  
  func analyzeWorkspaceEntry(
-@@ -248,6 +290,7 @@ func analyzeWorkspaceEntry(
+@@ -248,6 +291,7 @@ func analyzeWorkspaceEntry(
  	names sema.Resolver,
  	tokenCache *preprocess.TokenCache,
  	previous *analysis.Result,
@@ -3168,7 +3235,7 @@ index f834c01..114bc7d 100644
  ) (*analysis.Result, error) {
  	text, ok := open[workspacePathKey(entry)]
  	var err error
-@@ -257,11 +300,22 @@ func analyzeWorkspaceEntry(
+@@ -257,11 +301,23 @@ func analyzeWorkspaceEntry(
  			return nil, err
  		}
  	}
@@ -3183,6 +3250,7 @@ index f834c01..114bc7d 100644
 +	// pawn-analysis 0.30.3 can retain stale argument diagnostics when reusing
 +	// compatible expansions. Keep declaration caches but rebuild changed code.
 +	graph, err := analysis.AnalyzeContext(ctx, text, analysis.Options{
++		Predefined:           compilerPredefined,
 +		DiscardIncludeTokens: true,
 +		URI:                  coresource.FileURI(entry), Includes: resolver, Names: names, RetainExpanded: true,
 +		Revision: workspaceAnalysisRevision(root, entry, open), MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,
@@ -3195,7 +3263,7 @@ index f834c01..114bc7d 100644
  }
  
  type workspaceOverlayResolver struct {
-@@ -309,35 +363,44 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -309,35 +365,44 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  	queryText := strings.ToLower(params.Query)
  	items := make([]map[string]any, 0)
  	seen := make(map[string]bool)
@@ -3263,7 +3331,7 @@ index f834c01..114bc7d 100644
  		}
  	}
  	sort.Slice(items, func(i, j int) bool {
-@@ -349,15 +412,20 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
+@@ -349,15 +414,20 @@ func (s *server) workspaceSymbols(id, raw json.RawMessage) error {
  }
  
  func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
@@ -3288,7 +3356,7 @@ index f834c01..114bc7d 100644
  				return
  			}
  			key := fmt.Sprintf("%s:%d:%d", uri, span.Start, span.End)
-@@ -366,14 +434,14 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+@@ -366,14 +436,14 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
  			}
  			seen[key] = true
  			items = append(items, workspaceOccurrence{
@@ -3305,7 +3373,7 @@ index f834c01..114bc7d 100644
  				}
  			}
  			for _, reference := range table.References {
-@@ -390,7 +458,7 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+@@ -390,7 +460,7 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
  						continue
  					}
  				}
@@ -3314,7 +3382,7 @@ index f834c01..114bc7d 100644
  			}
  		}
  	}
-@@ -403,16 +471,16 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
+@@ -403,16 +473,16 @@ func (s *server) workspaceOccurrences(name string) []workspaceOccurrence {
  	return items
  }
  
@@ -3341,7 +3409,7 @@ index f834c01..114bc7d 100644
  		return "", nil, false
  	}
  	uri, ok := result.Registry.URI(file)
-@@ -422,7 +490,34 @@ func analysisSourceAt(result *analysis.Result, file coresource.FileID) (coresour
+@@ -422,7 +492,34 @@ func analysisSourceAt(result *analysis.Result, file coresource.FileID) (coresour
  	if file == result.File {
  		return uri, result.Preprocess.Source, true
  	}
@@ -3377,7 +3445,7 @@ index f834c01..114bc7d 100644
  }
  
  func (s *server) workspaceCompletionItems(items []map[string]any, prefix string) []map[string]any {
-@@ -432,7 +527,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
+@@ -432,7 +529,7 @@ func (s *server) workspaceCompletionItems(items []map[string]any, prefix string)
  			indexes[label] = index
  		}
  	}
@@ -3386,7 +3454,7 @@ index f834c01..114bc7d 100644
  		if result == nil || result.Symbols == nil {
  			continue
  		}
-@@ -519,3 +614,22 @@ func skipWorkspaceDirectory(name string) bool {
+@@ -519,3 +616,22 @@ func skipWorkspaceDirectory(name string) bool {
  func workspaceSourceExtension(extension string) bool {
  	return strings.EqualFold(extension, ".pwn") || strings.EqualFold(extension, ".inc")
  }

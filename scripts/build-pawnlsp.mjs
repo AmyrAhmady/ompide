@@ -30,6 +30,11 @@ const pin = JSON.parse(
   await readFile(path.join(root, "toolchain/pawnlsp-build.json"), "utf8")
 );
 const tools = await toolManifest(root);
+pin.compilerVersion = tools.tools.find(
+  (item) => item.name === "pawncc"
+)?.version;
+if (!/^\d+\.\d+\.\d+$/.test(pin.compilerVersion))
+  throw new Error("Missing or invalid bundled Pawn compiler version");
 const host = hostTarget();
 const tool = tools.tools.find((tool) => tool.name === "pawnlsp");
 const destination = path.join(root, "src-tauri/binaries", tool.destination);
@@ -169,7 +174,8 @@ try {
     windowsHide: true,
   });
   runGo([
-    "test", "-mod=vendor",
+    "test",
+    "-mod=vendor",
     "github.com/pawnkit/pawn-analysis",
     "github.com/pawnkit/pawn-analysis/preprocess",
     "github.com/pawnkit/pawnlint/pkg/editor",
@@ -185,7 +191,7 @@ try {
     "-mod=vendor",
     "-trimpath",
     "-buildvcs=false",
-    `-ldflags=-s -w -buildid= -X main.version=${pin.version}`,
+    `-ldflags=-s -w -buildid= -X main.version=${pin.version} -X github.com/pawnkit/pawnlsp/lsp.compilerVersion=${pin.compilerVersion}`,
     "-o",
     executable,
     "./cmd/pawnlsp",

@@ -104,7 +104,7 @@ if (process.argv[2] === "notices") {
     assert.ok(
       localBuildMatches(
         record,
-        pin,
+        { ...pin, compilerVersion: compiler.version },
         server,
         sha256(await readFile(serverPath)),
         true,
