@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.18`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.19`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -170,6 +170,18 @@ The `defined` operator uses the open.mp compiler's 63-byte symbol limit.
 Changing the pinned compiler version invalidates the cached server build.
 Selecting an external compiler for a project changes the build executable
 but leaves these language server defaults in place.
+
+Version `.19` uses the selected build's include paths for analysis, navigation
+and linting. Explicit `-i` arguments come first, followed by the project root,
+entry directory, `include_path`, `pawnkit.includePaths` and build includes.
+Quoted includes also check the compiler working directory and the including
+file's directory. To use a header under `dependencies/`, list its directory
+in the project configuration. The bundled server skips package discovery.
+
+Selecting a named build restarts the language session with its entry, paths
+and constants. Pawnlint uses the preprocessor's active include directives
+when the supplied analysis is complete and matches the document. It still
+reports missing headers and conflicting matches in active branches.
 
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
 checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,

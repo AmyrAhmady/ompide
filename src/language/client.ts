@@ -23,7 +23,8 @@ export async function startLanguageSession(
   document: string | undefined,
   onClosed: () => void,
   onProgress: (message?: string) => void,
-  synchronizeDocument: (uri: string) => boolean = () => true
+  synchronizeDocument: (uri: string) => boolean = () => true,
+  build?: { buildRoot: string; buildName: string }
 ): Promise<LanguageSession> {
   let stopping = false;
   const lifecycle = new DocumentLifecycle();
@@ -75,6 +76,7 @@ export async function startLanguageSession(
     name: "Pawn",
     messageTransports: { reader, writer },
     clientOptions: {
+      initializationOptions: build,
       documentSelector: [{ language: "pawn", scheme: "file" }],
       uriConverters: {
         code2Protocol: protocolUri,

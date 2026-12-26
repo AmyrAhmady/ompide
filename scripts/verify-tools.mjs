@@ -89,7 +89,7 @@ function fileUri(file) {
   return pathToFileURL(file).href.replaceAll("%7E", "~");
 }
 
-async function verifyLsp(workspace, includeDirectory = workspace) {
+async function verifyLsp(workspace, includeDirectory = workspace, buildName) {
   const child = spawn(bridgePath, [tool("pawnlsp"), workspace], {
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
@@ -156,6 +156,9 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
     const initialized = await request("initialize", {
       processId: process.pid,
       rootUri: fileUri(workspace),
+      initializationOptions: buildName
+        ? { buildRoot: workspace, buildName }
+        : undefined,
       workspaceFolders: [
         { uri: fileUri(workspace), name: path.basename(workspace) },
       ],
@@ -399,6 +402,12 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
     source += "\r\nstock original() { return 1; }\r\nLink:alias->original;\r\n";
     const [major, minor, build] = versions.pawncc.split(".").map(Number);
     source += [
+      "#if defined DISABLED_IN_THIS_BUILD",
+      "#include <missing_disabled_header>",
+      "#endif",
+      ...(buildName
+        ? ["#if !defined SDK_BUILD", "#error Wrong build", "#endif"]
+        : []),
       `#if !defined __PawnBuild || __PawnBuild != ${build} || __Pawn != ${major * 256 + minor}`,
       "#error Incorrect compiler version constants",
       "#endif",
@@ -432,6 +441,8 @@ async function verifyLsp(workspace, includeDirectory = workspace) {
       diagnostics.items.every(
         (item) =>
           item.code !== "parse-error" &&
+          item.code !== "missing-include" &&
+          item.code !== "ambiguous-include" &&
           !item.code?.startsWith("pawn-parser:") &&
           !item.code?.startsWith("pawn-analysis:preprocess/")
       ),
@@ -494,6 +505,9 @@ try {
   // The real server must expand tag-pattern macros before checking native arity.
   // Keep this in the LSP-only copy; the compiler fixture stays independent.
   const include = path.join(lspWorkspace, "math.inc");
+  const unused = path.join(lspWorkspace, "dependencies", "unused");
+  await mkdir(unused, { recursive: true });
+  await writeFile(path.join(unused, "math.inc"), "#error Unconfigured SDK\n");
   await writeFile(
     include,
     (await readFile(include, "utf8")) +
@@ -521,11 +535,14 @@ try {
   );
   const manifestPath = path.join(externalProject, "pawn.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  manifest.pawnkit.includePaths = ["../shared SDK"];
+  manifest.build = {};
+  manifest.builds = [
+    { name: "sdk", includes: ["../shared SDK"], constants: { SDK_BUILD: 1 } },
+  ];
   await writeFile(manifestPath, JSON.stringify(manifest, null, 2));
-  await verifyLsp(externalProject, sdk);
+  await verifyLsp(externalProject, sdk, "sdk");
   evidence.checks.push(
-    "Shared external SDK: real LSP completion, definition target, diagnostics and formatting across a sibling include directory."
+    "The selected build resolves its external SDK, skips inactive includes and ignores unconfigured dependency folders."
   );
 
   await writeFile(

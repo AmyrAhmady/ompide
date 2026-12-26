@@ -152,21 +152,58 @@ index 8eda3a8..9bde02e 100644
  			Blue: float64(value&0xff) / 255, Alpha: float64(alpha) / 255,
 diff --git a/lsp/compiler_constants.go b/lsp/compiler_constants.go
 new file mode 100644
-index 0000000..1068701
+index 0000000..91c2e52
 --- /dev/null
 +++ b/lsp/compiler_constants.go
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,65 @@
 +package lsp
 +
 +import (
++	"fmt"
++	"maps"
 +	"strconv"
 +	"strings"
++
++	"github.com/pawnkit/pawn-analysis/preprocess"
++	projectmodel "github.com/pawnkit/pawn-project/project"
 +)
 +
 +// The bundled compiler version is supplied by the release build. Standalone
 +// builds without a known compiler must not claim any specific feature level.
 +var compilerVersion string
 +var compilerPredefined = compilerConstants(compilerVersion)
++
++func projectPredefined(includes preprocess.IncludeResolver) map[string]string {
++	if p, ok := includes.(projectIncludeResolver); ok && p.predefined != nil {
++		return p.predefined
++	}
++	return compilerPredefined
++}
++
++func buildPredefined(p *projectmodel.Project) map[string]string {
++	build := p.Selection().Build
++	if build == nil {
++		return compilerPredefined
++	}
++	constants := make(map[string]string)
++	maps.Copy(constants, compilerPredefined)
++	for _, arg := range build.Args {
++		if name, value, ok := strings.Cut(arg, "="); ok && name != "" && !strings.HasPrefix(name, "-") {
++			constants[name] = value
++		}
++	}
++	for name, value := range build.Constants {
++		switch value {
++		case nil, true:
++			constants[name] = "1"
++		case false:
++			constants[name] = "0"
++		default:
++			constants[name] = fmt.Sprint(value)
++		}
++	}
++	return constants
++}
 +
 +func compilerConstants(version string) map[string]string {
 +	parts := strings.Split(version, ".")
@@ -211,6 +248,137 @@ index 0000000..4c82641
 +	result := preprocess.Run([]byte(src), preprocess.Options{Predefined: compilerConstants("3.11.12")})
 +	if len(result.Diagnostics) != 0 {
 +		t.Fatal(result.Diagnostics)
++	}
++}
+diff --git a/lsp/compiler_includes_test.go b/lsp/compiler_includes_test.go
+new file mode 100644
+index 0000000..b8c01f9
+--- /dev/null
++++ b/lsp/compiler_includes_test.go
+@@ -0,0 +1,125 @@
++package lsp
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	coresource "github.com/pawnkit/pawnkit-core/source"
++	lintproject "github.com/pawnkit/pawnlint/pkg/project"
++)
++
++func includeFixture(t *testing.T, root string, files map[string]string) {
++	t.Helper()
++	for name, text := range files {
++		path := filepath.Join(root, name)
++		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
++			t.Fatal(err)
++		}
++		writeNavigationSource(t, path, text)
++	}
++}
++
++func TestCompilerIncludeOrder(t *testing.T) {
++	root := t.TempDir()
++	includeFixture(t, root, map[string]string{
++		"pawn.json":   `{"entry":"gm/main.pwn","include_path":"first","pawnkit":{"schemaVersion":1,"includePaths":["sdk","first"]},"build":{"includes":["shared"],"args":["-iflags"]},"builds":[{"name":"release","input":"other/main.pwn","includes":["dependencies/pkg"],"args":["-irelease"]}]}`,
++		"gm/main.pwn": "", "other/main.pwn": "",
++		"dependencies/pkg/only.inc": "new dependency;",
++		"shared/item.inc":           "new shared;",
++		"sdk/item.inc":              "new sdk;",
++		"flags/item.inc":            "new flags;",
++		"item.inc":                  "new root;",
++		"gm/item.inc":               "new gm;",
++	})
++	path := filepath.Join(root, "gm", "main.pwn")
++	for _, tc := range []struct {
++		name, entry, selected string
++		roots                 []string
++		dependency            bool
++	}{
++		{"", "gm/main.pwn", "new flags;", []string{"flags", ".", "gm", "first", "sdk", "shared"}, false},
++		{"release", "other/main.pwn", "new root;", []string{"release", ".", "other", "first", "sdk", "dependencies/pkg"}, true},
++	} {
++		s := server{buildRoot: root, buildName: tc.name}
++		resolver, _, _, entry := s.projectContext(path)
++		if resolver == nil || workspacePathKey(entry) != workspacePathKey(filepath.Join(root, tc.entry)) {
++			t.Fatalf("entry %q", entry)
++		}
++		got := resolver.(projectIncludeResolver).project.Paths().IncludeRoots
++		var want []string
++		for _, dir := range tc.roots {
++			want = append(want, filepath.ToSlash(filepath.Join(root, dir)))
++		}
++		if !slices.Equal(got, want) {
++			t.Fatalf("roots %v want %v", got, want)
++		}
++		uri := coresource.FileURI(entry).String()
++		data, _, ok := resolver.Resolve(uri, "item", true)
++		if !ok || string(data) != tc.selected {
++			t.Fatalf("wrong selection %s", data)
++		}
++		if quoted, _, ok := resolver.Resolve(uri, "item", false); !ok || string(quoted) != "new root;" {
++			t.Fatalf("quoted selection %s", quoted)
++		}
++		if _, _, ok := resolver.Resolve(uri, "only", true); ok != tc.dependency {
++			t.Fatalf("dependency visible=%v", ok)
++		}
++	}
++}
++
++func TestInactiveIncludesFollowPreprocessor(t *testing.T) {
++	root := t.TempDir()
++	const src = `#include <outer>
++#if defined ENABLED && ENABLED
++    #include <ambiguous>
++    #include <missing>
++#else
++    #if 0
++        #include <nested_missing>
++    #endif
++#endif
++main(){}
++`
++	includeFixture(t, root, map[string]string{
++		"pawn.json":       `{"entry":"main.pwn","pawnkit":{"schemaVersion":1,"includePaths":["a","b"]},"build":{},"builds":[{"name":"enabled","constants":{"ENABLED":true}},{"name":"numeric","args":["ENABLED=1"]}]}`,
++		"main.pwn":        src,
++		"a/outer.inc":     "#if defined DISABLED\n#include <off>\n#elseif defined ENABLED\n#include <inner>\n#else\n#tryinclude <optional>\n#endif\n",
++		"a/ambiguous.inc": "new selected;", "b/ambiguous.inc": "new shadowed;",
++		"a/inner.inc": "new inner;", "b/inner.inc": "new other;",
++		"dependencies/pkg/outer.inc": "#error package was implicitly loaded",
++	})
++	path := filepath.Join(root, "main.pwn")
++	cache := lintproject.NewParseCache()
++	for _, build := range []string{"", "enabled", "", "numeric", ""} {
++		resolver, _, _, _ := loadBuildContext(path, build)
++		if resolver == nil {
++			t.Fatal("no resolver")
++		}
++		doc := &document{Path: path, URI: coresource.FileURI(path).String(), Includes: resolver, Text: []byte(src)}
++		shared := analysis.Analyze(doc.Text, analysis.Options{URI: coresource.URI(doc.URI), Includes: resolver, Predefined: projectPredefined(resolver), RetainExpanded: true})
++		findings, err := lintDocument(context.Background(), doc, cache, shared.WithoutExpandedSyntax())
++		if err != nil {
++			t.Fatal(err)
++		}
++		var issues []string
++		for _, d := range findings {
++			if strings.Contains(d.RuleID, "include") {
++				issues = append(issues, d.Message)
++			}
++		}
++		if build == "" && len(issues) != 0 {
++			t.Fatalf("disabled: %v", issues)
++		}
++		if build != "" {
++			text := strings.Join(issues, "\n")
++			if len(issues) != 3 || !strings.Contains(text, "a/ambiguous.inc") || !strings.Contains(text, "b/ambiguous.inc") || !strings.Contains(text, "inner.inc") || !strings.Contains(text, "missing") {
++				t.Fatalf("%s: %v", build, issues)
++			}
++		}
 +	}
 +}
 diff --git a/lsp/completion.go b/lsp/completion.go
@@ -1621,7 +1789,7 @@ index 0000000..c4f2621
 +}
 diff --git a/lsp/navigation_cache.go b/lsp/navigation_cache.go
 new file mode 100644
-index 0000000..15d8138
+index 0000000..c68fee0
 --- /dev/null
 +++ b/lsp/navigation_cache.go
 @@ -0,0 +1,196 @@
@@ -1734,7 +1902,7 @@ index 0000000..15d8138
 +		}
 +		program = &navigationProgram{}
 +		result, err := analysis.IndexSourceContext(ctx, text, analysis.Options{
-+			Predefined: compilerPredefined,
++			Predefined: projectPredefined(p.resolver.base),
 +			URI:        uri, Includes: navigationRecorder{pass: p, program: program},
 +			TokenCache: tokens, MaxOutputTokens: analysisOutputTokenLimit,
 +		})
@@ -2321,10 +2489,10 @@ index 0e2aae6..9b1aa00 100644
  				continue
  			}
 diff --git a/lsp/server.go b/lsp/server.go
-index 91bf675..103b0d0 100644
+index 91bf675..75d3b5b 100644
 --- a/lsp/server.go
 +++ b/lsp/server.go
-@@ -79,34 +79,40 @@ type publishQueue struct {
+@@ -79,34 +79,42 @@ type publishQueue struct {
  }
  
  type server struct {
@@ -2373,6 +2541,8 @@ index 91bf675..103b0d0 100644
 +	inlayRefreshSupport  bool
 +	rules                *lint.Registrar
 +	managedRoots         []string
++	buildName            string
++	buildRoot            string
 +	workspaces           map[string]*workspaceIndex
 +	projectRevision      int64
 +	tokenCache           *preprocess.TokenCache
@@ -2389,7 +2559,57 @@ index 91bf675..103b0d0 100644
  )
  
  type apiNameResolver struct {
-@@ -298,6 +304,8 @@ func Run(in io.Reader, out io.Writer) error {
+@@ -115,7 +123,9 @@ type apiNameResolver struct {
+ }
+ 
+ type projectIncludeResolver struct {
+-	resolver interface {
++	project    *projectmodel.Project
++	predefined map[string]string
++	resolver   interface {
+ 		Resolve(fromFile, spec string, quoted bool) (string, bool)
+ 		Complete(fromFile, prefix string, quoted bool, limit int) []projectinclude.Candidate
+ 	}
+@@ -147,16 +157,33 @@ func (r projectIncludeResolver) Resolve(fromURI, path string, angle bool) ([]byt
+ }
+ 
+ func loadProjectContext(path string, extraRoots ...string) (preprocess.IncludeResolver, string, string, string) {
++	return loadBuildContext(path, "", extraRoots...)
++}
++
++func (s *server) projectContext(path string) (preprocess.IncludeResolver, string, string, string) {
++	if s.buildName != "" && s.buildRoot != "" {
++		rel, err := filepath.Rel(s.buildRoot, path)
++		if err == nil && filepath.IsLocal(rel) {
++			resolver, profile, root, entry := loadBuildContext(s.buildRoot, s.buildName, s.managedRoots...)
++			if resolver != nil {
++				return resolver, profile, root, entry
++			}
++		}
++	}
++	return loadProjectContext(path, s.managedRoots...)
++}
++
++func loadBuildContext(path, build string, extraRoots ...string) (preprocess.IncludeResolver, string, string, string) {
+ 	fsys := fsx.OS{}
+-	project, err := projectmodel.Load(coresource.NewRegistry(), fsys, path, projectmodel.Options{
+-		ManagedIncludeRoots: extraRoots,
+-	})
++	opts := projectmodel.Options{CompilerIncludes: true, ManagedIncludeRoots: extraRoots}
++	opts.Profile.BuildName = build
++	project, err := projectmodel.Load(coresource.NewRegistry(), fsys, path, opts)
+ 	if err != nil {
+ 		return nil, "", filepath.Dir(path), ""
+ 	}
+ 	return projectIncludeResolver{
+-		resolver: project.IncludeResolver(),
+-		fsys:     fsys,
++		resolver: project.IncludeResolver(), project: project, predefined: buildPredefined(project),
++		fsys: fsys,
+ 	}, project.Selection().ProfileID, project.Root(), project.Paths().Entry
+ }
+ 
+@@ -298,6 +325,8 @@ func Run(in io.Reader, out io.Writer) error {
  
  // RunOptions configures optional server diagnostics.
  type RunOptions struct {
@@ -2398,7 +2618,7 @@ index 91bf675..103b0d0 100644
  	AnalysisTrace func(uri string, version int, event analysis.TraceEvent)
  }
  
-@@ -310,12 +318,14 @@ func RunWithOptions(in io.Reader, out io.Writer, opts RunOptions) error {
+@@ -310,12 +339,14 @@ func RunWithOptions(in io.Reader, out io.Writer, opts RunOptions) error {
  	s := &server{
  		in: bufio.NewReader(in), out: out, documents: make(map[string]*document),
  		names: apiNameResolver{index: apiIndex}, snapshot: query.New(), rules: lintrules.Default(),
@@ -2415,7 +2635,7 @@ index 91bf675..103b0d0 100644
  	for {
  		body, err := readFrame(s.in)
  		if errors.Is(err, io.EOF) {
-@@ -362,6 +372,11 @@ func (s *server) handle(request message) (bool, error) {
+@@ -362,12 +393,19 @@ func (s *server) handle(request message) (bool, error) {
  	case "initialize":
  		var params struct {
  			Capabilities struct {
@@ -2427,15 +2647,26 @@ index 91bf675..103b0d0 100644
  				Window struct {
  					WorkDoneProgress bool `json:"workDoneProgress"`
  				} `json:"window"`
-@@ -390,6 +405,7 @@ func (s *server) handle(request message) (bool, error) {
+ 			} `json:"capabilities"`
+ 			InitializationOptions struct {
+ 				IncludePaths []string `json:"includePaths"`
++				BuildName    string   `json:"buildName"`
++				BuildRoot    string   `json:"buildRoot"`
+ 				PawnKit      *struct {
+ 					ProtocolVersion     int      `json:"protocolVersion"`
+ 					ManagedIncludeRoots []string `json:"managedIncludeRoots"`
+@@ -389,7 +427,10 @@ func (s *server) handle(request message) (bool, error) {
+ 			return false, err
  		}
  		s.managedRoots = cleaned
++		s.buildName = params.InitializationOptions.BuildName
++		s.buildRoot = params.InitializationOptions.BuildRoot
  		s.workDoneProgress = params.Capabilities.Window.WorkDoneProgress
 +		s.inlayRefreshSupport = params.Capabilities.Workspace.InlayHint.RefreshSupport
  		s.projectRevision++
  		return false, s.respond(request.ID, map[string]any{
  			"capabilities": map[string]any{
-@@ -449,57 +465,114 @@ func (s *server) handle(request message) (bool, error) {
+@@ -449,57 +490,114 @@ func (s *server) handle(request message) (bool, error) {
  	case "pawnkit/didChangeManagedTools":
  		return false, s.didChangeManagedTools(request.Params)
  	case "workspace/symbol":
@@ -2569,7 +2800,16 @@ index 91bf675..103b0d0 100644
  	case "textDocument/formatting":
  		return false, s.formatting(request.ID, request.Params)
  	case "textDocument/rangeFormatting":
-@@ -661,8 +734,9 @@ func (s *server) didOpen(raw json.RawMessage) error {
+@@ -627,7 +725,7 @@ func (s *server) didOpen(raw json.RawMessage) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	includes, profile, root, entry := loadProjectContext(path, s.managedRoots...)
++	includes, profile, root, entry := s.projectContext(path)
+ 	names := s.names
+ 	candidates := includeCandidates(includes)
+ 	if active := s.activeProjectDocument(path); active != nil {
+@@ -661,8 +759,9 @@ func (s *server) didOpen(raw json.RawMessage) error {
  	s.mu.Lock()
  	s.documents[doc.URI] = doc
  	s.mu.Unlock()
@@ -2580,7 +2820,7 @@ index 91bf675..103b0d0 100644
  	return nil
  }
  
-@@ -779,6 +853,7 @@ func (s *server) didChange(raw json.RawMessage) error {
+@@ -779,6 +878,7 @@ func (s *server) didChange(raw json.RawMessage) error {
  		s.restartWorkspaceIndex(next)
  	}
  	s.schedulePublishAfter(next, s.snapshot, documentPublishDebounce)
@@ -2588,7 +2828,7 @@ index 91bf675..103b0d0 100644
  	return nil
  }
  
-@@ -797,6 +872,10 @@ func (s *server) didClose(raw json.RawMessage) error {
+@@ -797,6 +897,10 @@ func (s *server) didClose(raw json.RawMessage) error {
  	}
  	s.mu.Lock()
  	delete(s.documents, params.TextDocument.URI)
@@ -2599,7 +2839,7 @@ index 91bf675..103b0d0 100644
  	inUse := false
  	if doc != nil {
  		for _, current := range s.documents {
-@@ -812,17 +891,33 @@ func (s *server) didClose(raw json.RawMessage) error {
+@@ -812,17 +916,33 @@ func (s *server) didClose(raw json.RawMessage) error {
  		}
  		delete(s.workspaces, doc.Root)
  	}
@@ -2634,7 +2874,7 @@ index 91bf675..103b0d0 100644
  	s.mu.Lock()
  	documents := make([]*document, 0, len(s.documents))
  	for _, doc := range s.documents {
-@@ -832,6 +927,10 @@ func (s *server) reloadProjects() error {
+@@ -832,6 +952,10 @@ func (s *server) reloadProjects() error {
  		}
  	}
  	s.projectRevision++
@@ -2645,7 +2885,16 @@ index 91bf675..103b0d0 100644
  	for _, index := range s.workspaces {
  		if index.cancel != nil {
  			index.cancel()
-@@ -857,8 +956,8 @@ func (s *server) reloadProjects() error {
+@@ -842,7 +966,7 @@ func (s *server) reloadProjects() error {
+ 	s.mu.Unlock()
+ 
+ 	for _, doc := range documents {
+-		includes, profile, root, entry := loadProjectContext(doc.Path, s.managedRoots...)
++		includes, profile, root, entry := s.projectContext(doc.Path)
+ 		names := s.names
+ 		if resolver, ok := names.(apiNameResolver); ok {
+ 			resolver.profile = profile
+@@ -857,8 +981,8 @@ func (s *server) reloadProjects() error {
  		if s.documents[doc.URI] == doc {
  			s.documents[doc.URI] = next
  			s.mu.Unlock()
@@ -2655,7 +2904,7 @@ index 91bf675..103b0d0 100644
  		} else {
  			s.mu.Unlock()
  		}
-@@ -916,7 +1015,7 @@ func (s *server) schedulePublishAfter(doc *document, snapshot *query.Snapshot, d
+@@ -916,7 +1040,7 @@ func (s *server) schedulePublishAfter(doc *document, snapshot *query.Snapshot, d
  	s.publishes[doc.URI] = &publishQueue{active: request}
  	s.mu.Unlock()
  
@@ -2664,7 +2913,7 @@ index 91bf675..103b0d0 100644
  		defer cancel()
  		for current := request; current != nil; {
  			s.runPublish(current)
-@@ -959,26 +1058,25 @@ func (s *server) runPublish(request *publishRequest) {
+@@ -959,26 +1083,25 @@ func (s *server) runPublish(request *publishRequest) {
  	}
  }
  
@@ -2692,7 +2941,7 @@ index 91bf675..103b0d0 100644
  	if shared == nil && analysisErr == nil {
  		shared, analysisErr = snapshot.Analyze(ctx, coresource.URI(doc.URI), analysis.Options{
 -			URI: coresource.URI(doc.URI), Includes: doc.Includes, Names: doc.Names, RetainExpanded: true,
-+			Predefined: compilerPredefined,
++			Predefined: projectPredefined(doc.Includes),
 +			URI:        coresource.URI(doc.URI), Includes: s.openIncludes(doc), Names: doc.Names, RetainExpanded: true,
  			MaxOutputTokens:          analysisOutputTokenLimit,
  			Revision:                 fmt.Sprintf("%s:%T:%T:%d", doc.Path, doc.Includes, doc.Names, doc.Revision),
@@ -2704,7 +2953,7 @@ index 91bf675..103b0d0 100644
  		})
  	}
  	if analysisErr != nil {
-@@ -988,12 +1086,28 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
+@@ -988,12 +1111,28 @@ func (s *server) publish(ctx context.Context, doc *document, snapshot *query.Sna
  		return ctx.Err()
  	}
  	doc.Analysis = shared
@@ -2734,7 +2983,7 @@ index 91bf675..103b0d0 100644
  	if ctx.Err() != nil {
  		return ctx.Err()
  	}
-@@ -1111,8 +1225,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
+@@ -1111,8 +1250,9 @@ func (s *server) documentSymbols(id, raw json.RawMessage) error {
  	doc := s.readyDocument(params.TextDocument.URI)
  	items := make([]map[string]any, 0)
  	if doc != nil && doc.Analysis != nil && doc.Analysis.Symbols != nil {
@@ -2745,7 +2994,7 @@ index 91bf675..103b0d0 100644
  			items = append(items, map[string]any{
  				"name": item.Name, "kind": symbolKind(item.Kind),
  				"range": rng, "selectionRange": rng,
-@@ -1179,7 +1294,7 @@ func (s *server) definition(id, raw json.RawMessage) error {
+@@ -1179,7 +1319,7 @@ func (s *server) definition(id, raw json.RawMessage) error {
  				break
  			}
  			if _, span, found := localDeclarationSource(doc.Analysis, decl); found {
@@ -2754,7 +3003,7 @@ index 91bf675..103b0d0 100644
  			}
  		}
  	}
-@@ -1821,6 +1936,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1821,6 +1961,7 @@ func (s *server) references(id, raw json.RawMessage) error {
  		}
  		_, api := apiEntry(doc.Names, name)
  		if hasDeclaration || api {
@@ -2762,7 +3011,7 @@ index 91bf675..103b0d0 100644
  			locations := make([]map[string]any, 0, len(occurrences))
  			for _, occurrence := range occurrences {
  				if occurrence.declaration && !params.Context.IncludeDeclaration {
-@@ -1828,7 +1944,7 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1828,7 +1969,7 @@ func (s *server) references(id, raw json.RawMessage) error {
  				}
  				locations = append(locations, map[string]any{
  					"uri":   occurrence.uri.String(),
@@ -2771,7 +3020,7 @@ index 91bf675..103b0d0 100644
  				})
  			}
  			return s.respond(id, locations)
-@@ -1837,23 +1953,24 @@ func (s *server) references(id, raw json.RawMessage) error {
+@@ -1837,23 +1978,24 @@ func (s *server) references(id, raw json.RawMessage) error {
  	if !ok {
  		return s.respond(id, []any{})
  	}
@@ -2800,7 +3049,17 @@ index 91bf675..103b0d0 100644
  	}
  }
  
-@@ -2029,12 +2146,12 @@ func diagnosticRange(source []byte, finding diagnostic.Diagnostic) lspRange {
+@@ -1892,7 +2034,8 @@ func dedupeDiagnostics(items []lspDiagnostic) []lspDiagnostic {
+ }
+ 
+ func lintDocument(ctx context.Context, doc *document, cache *lintproject.ParseCache, shared *analysis.Result) ([]diagnostic.Diagnostic, error) {
+-	return editor.DiagnoseContextWithCache(ctx, doc.Path, doc.text(), filepath.Dir(doc.Path), cache, shared)
++	resolver, _ := doc.Includes.(projectIncludeResolver)
++	return editor.DiagnoseProject(ctx, doc.Path, doc.text(), filepath.Dir(doc.Path), cache, shared, resolver.project)
+ }
+ 
+ func (s *server) codeActions(id, raw json.RawMessage) error {
+@@ -2029,12 +2172,12 @@ func diagnosticRange(source []byte, finding diagnostic.Diagnostic) lspRange {
  }
  
  func offsetRange(source []byte, start, end int) lspRange {
@@ -2815,7 +3074,7 @@ index 91bf675..103b0d0 100644
  	return offsetPositionWithIndex(index, offset)
  }
  
-@@ -2043,13 +2160,9 @@ func offsetRangeWithIndex(index *coresource.LineIndex, start, end int) lspRange
+@@ -2043,13 +2186,9 @@ func offsetRangeWithIndex(index *coresource.LineIndex, start, end int) lspRange
  }
  
  func offsetPositionWithIndex(index *coresource.LineIndex, offset int) position {
@@ -2832,7 +3091,7 @@ index 91bf675..103b0d0 100644
  	for offset > 0 && !index.ValidOffset(coresource.Offset(offset)) {
  		offset--
  	}
-@@ -2169,3 +2282,11 @@ func (s *server) write(value any) error {
+@@ -2169,3 +2308,11 @@ func (s *server) write(value any) error {
  	_, err = s.out.Write(body)
  	return err
  }
@@ -2845,7 +3104,7 @@ index 91bf675..103b0d0 100644
 +	_ = s.write(map[string]any{"jsonrpc": "2.0", "id": id, "method": "workspace/inlayHint/refresh"})
 +}
 diff --git a/lsp/server_test.go b/lsp/server_test.go
-index 696891c..1d10b4f 100644
+index 696891c..3d059b0 100644
 --- a/lsp/server_test.go
 +++ b/lsp/server_test.go
 @@ -219,7 +219,7 @@ func TestServerReturnsUnchangedDiagnostics(t *testing.T) {
@@ -2927,6 +3186,15 @@ index 696891c..1d10b4f 100644
  		tokenCache: preprocess.NewTokenCache(),
  		analysisTrace: func(gotURI string, version int, event analysis.TraceEvent) {
  			if gotURI != doc.URI || version != doc.Version {
+@@ -607,7 +593,7 @@ func TestServerReturnsWorkspaceDiagnostics(t *testing.T) {
+ 	if err := os.MkdirAll(filepath.Dir(dependencyPath), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if err := os.WriteFile(filepath.Join(root, "pawn.json"), []byte(`{"entry":"main.pwn"}`), 0o600); err != nil {
++	if err := os.WriteFile(filepath.Join(root, "pawn.json"), []byte(`{"entry":"main.pwn","pawnkit":{"schemaVersion":1,"includePaths":["dependencies/stdlib"]}}`), 0o600); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if err := os.WriteFile(dependencyPath, []byte("#define OPEN_MP\n"), 0o600); err != nil {
 diff --git a/lsp/signature.go b/lsp/signature.go
 index 6a1296c..c97a8c6 100644
 --- a/lsp/signature.go
@@ -2984,7 +3252,7 @@ index 6a1296c..c97a8c6 100644
  		for _, occurrence := range occurrences {
  			if occurrence.declaration {
 diff --git a/lsp/workspace.go b/lsp/workspace.go
-index f834c01..7018eef 100644
+index f834c01..35e67f2 100644
 --- a/lsp/workspace.go
 +++ b/lsp/workspace.go
 @@ -2,6 +2,7 @@ package lsp
@@ -3209,7 +3477,7 @@ index f834c01..7018eef 100644
  	}
  	workspace, err := snapshot.AnalyzeWorkspace(ctx, analysis.Options{
 -		Includes: includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
-+		Predefined: compilerPredefined,
++		Predefined: projectPredefined(includes),
 +		Includes:   includes, Names: names, Revision: root, MaxOutputTokens: analysisOutputTokenLimit,
  		TokenCache: tokenCache, SkipSemantics: true,
  	})
@@ -3250,7 +3518,7 @@ index f834c01..7018eef 100644
 +	// pawn-analysis 0.30.3 can retain stale argument diagnostics when reusing
 +	// compatible expansions. Keep declaration caches but rebuild changed code.
 +	graph, err := analysis.AnalyzeContext(ctx, text, analysis.Options{
-+		Predefined:           compilerPredefined,
++		Predefined:           projectPredefined(includes),
 +		DiscardIncludeTokens: true,
 +		URI:                  coresource.FileURI(entry), Includes: resolver, Names: names, RetainExpanded: true,
 +		Revision: workspaceAnalysisRevision(root, entry, open), MaxOutputTokens: analysisOutputTokenLimit, TokenCache: tokenCache, Previous: previous,

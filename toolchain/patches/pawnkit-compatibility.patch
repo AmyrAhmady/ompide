@@ -2468,6 +2468,17 @@
  func resolveTagMacros(text string, macros map[string]preprocess.Macro) string {
  	if text == "" || len(macros) == 0 {
  		return text
+--- a/vendor/github.com/pawnkit/pawnlint/internal/project/canonical.go
++++ b/vendor/github.com/pawnkit/pawnlint/internal/project/canonical.go
+@@ -17,7 +17,7 @@ func Canonical(start string, managedRoots []string) (*projectmodel.Project, erro
+ 		return nil, err
+ 	}
+ 	project, err := projectmodel.Load(source.NewRegistry(), projectfs.OS{}, absolute, projectmodel.Options{
+-		ManagedIncludeRoots: managedRoots,
++		CompilerIncludes: true, ManagedIncludeRoots: managedRoots,
+ 	})
+ 	if errors.Is(err, workspace.ErrNotFound) {
+ 		return nil, nil
 --- a/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
 +++ b/vendor/github.com/pawnkit/pawnlint/internal/semantic/compact_declare.go
 @@ -39,7 +39,7 @@ func (m *CompactModel) declareCompact(decl, nameNode syntax.NodeID, kind SymbolK
@@ -2632,6 +2643,50 @@
  	compactUncertain uint8 = 1 << iota
  	compactInactive
 --- /dev/null
++++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/active_includes.go
+@@ -0,0 +1,41 @@
++package editor
++
++import (
++	"bytes"
++	"path/filepath"
++
++	analysis "github.com/pawnkit/pawn-analysis"
++	"github.com/pawnkit/pawnkit-core/source"
++)
++
++// The preprocessor records every active directive, including unresolved
++// ones. An empty set for a visited file is different from missing data.
++// Union repeated visits so a directive enabled in any pass stays visible.
++func activeIncludes(path string, content []byte, shared *analysis.Result) map[string]map[int]bool {
++	if shared == nil || shared.Preprocess == nil {
++		return nil
++	}
++	pre := shared.Preprocess
++	if pre.Truncated || len(pre.Files) == 0 || source.URI(pre.Files[0].URI) != source.FileURI(path) || !bytes.Equal(pre.Source, content) {
++		return nil
++	}
++	byPath := make(map[string]map[int]bool, len(pre.Files))
++	byIndex := make([]map[int]bool, len(pre.Files))
++	for index, file := range pre.Files {
++		filename, err := source.URI(file.URI).Filename()
++		if err != nil {
++			continue
++		}
++		key := filepath.Clean(filename)
++		if byPath[key] == nil {
++			byPath[key] = make(map[int]bool)
++		}
++		byIndex[index] = byPath[key]
++	}
++	for _, inc := range pre.Includes {
++		if inc.Active && int(inc.File) < len(byIndex) && byIndex[inc.File] != nil {
++			byIndex[inc.File][inc.DirectiveSpan.Start] = true
++		}
++	}
++	return byPath
++}
+--- /dev/null
 +++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/compact_test.go
 @@ -0,0 +1,40 @@
 +package editor_test
@@ -2676,7 +2731,54 @@
 +}
 --- a/vendor/github.com/pawnkit/pawnlint/pkg/editor/editor.go
 +++ b/vendor/github.com/pawnkit/pawnlint/pkg/editor/editor.go
-@@ -134,7 +134,10 @@ func diagnoseContextWithTimings(
+@@ -10,6 +10,7 @@ import (
+ 	analysis "github.com/pawnkit/pawn-analysis"
+ 	"github.com/pawnkit/pawn-parser"
+ 	"github.com/pawnkit/pawn-parser/token"
++	projectmodel "github.com/pawnkit/pawn-project/project"
+ 	coresource "github.com/pawnkit/pawnkit-core/source"
+ 	"github.com/pawnkit/pawnlint/internal/config"
+ 	projectcontext "github.com/pawnkit/pawnlint/internal/project"
+@@ -75,6 +76,16 @@ func diagnoseContextWithTimings(
+ 	observeProject func(project.TimingEvent),
+ 	observeLint func(lint.TimingEvent),
+ ) ([]diagnostic.Diagnostic, error) {
++	return diagnoseProject(ctx, path, content, workingDir, cache, shared, nil, observeProject, observeLint)
++}
++
++// DiagnoseProject shares the server's selected build, including the exact
++// include order used to preprocess the current document.
++func DiagnoseProject(ctx context.Context, path string, content []byte, workingDir string, cache *project.ParseCache, shared *analysis.Result, configured *projectmodel.Project) ([]diagnostic.Diagnostic, error) {
++	return diagnoseProject(ctx, path, content, workingDir, cache, shared, configured, nil, nil)
++}
++
++func diagnoseProject(ctx context.Context, path string, content []byte, workingDir string, cache *project.ParseCache, shared *analysis.Result, canonical *projectmodel.Project, observeProject func(project.TimingEvent), observeLint func(lint.TimingEvent)) ([]diagnostic.Diagnostic, error) {
+ 	if err := ctx.Err(); err != nil {
+ 		return nil, err
+ 	}
+@@ -102,13 +113,17 @@ func diagnoseContextWithTimings(
+ 		}
+ 		includePaths[i] = p
+ 	}
+-	canonical, err := projectcontext.Canonical(workingDir, includePaths)
+-	if err != nil {
+-		return nil, err
++	if canonical == nil {
++		canonical, err = projectcontext.Canonical(workingDir, includePaths)
++		if err != nil {
++			return nil, err
++		}
+ 	}
++	var quotedRoot string
+ 	if canonical != nil {
++		quotedRoot = filepath.FromSlash(canonical.Root())
+ 		includePaths = projectcontext.IncludeRoots(canonical)
+-		workingDir = filepath.FromSlash(canonical.Root())
++		workingDir = quotedRoot
+ 	}
+ 
+ 	var rootTokens []token.Token
+@@ -134,7 +149,10 @@ func diagnoseContextWithTimings(
  	}
  	var sharedSources []project.Source
  	if shared != nil && shared.Preprocess != nil {
@@ -2688,7 +2790,7 @@
  		for i, file := range shared.Preprocess.Files {
  			uri := coresource.URI(file.URI)
  			filename, err := uri.Filename()
-@@ -146,13 +149,16 @@ func diagnoseContextWithTimings(
+@@ -146,13 +164,16 @@ func diagnoseContextWithTimings(
  				continue
  			}
  			path := filepath.Clean(canonical)
@@ -2706,10 +2808,13 @@
  			if compactSyntax != nil && rootParsed != nil {
  				continue
  			}
-@@ -175,6 +181,9 @@ func diagnoseContextWithTimings(
+@@ -174,7 +195,12 @@ func diagnoseContextWithTimings(
+ 		project.Options{
  			WorkingDir: workingDir, IncludePaths: includePaths, Defines: resolved.Source.Defines,
  			ParseCache: cache, Features: &features, RootTokens: rootTokens, RootParsed: rootParsed, ObserveTiming: observeProject,
++			QuotedRoot:     quotedRoot,
  			IncludeSources: sharedSources,
++			ActiveIncludes: activeIncludes(path, content, shared),
 +			// Keep the full root for rules and use compact syntax for dependencies
 +			// when there is no long-lived parse cache to populate.
 +			ReleaseIncludes: cache == nil && rootParsed != nil,
@@ -2972,7 +3077,30 @@
  	}
 --- a/vendor/github.com/pawnkit/pawnlint/pkg/project/includes.go
 +++ b/vendor/github.com/pawnkit/pawnlint/pkg/project/includes.go
-@@ -218,12 +218,23 @@ func (m *Model) resolveFileIncludes(file *File) error {
+@@ -161,6 +161,7 @@ func (m *Model) resolveFileIncludes(file *File) error {
+ 	var snapshotIdentities []defineSnapshotIdentity
+ 	dirty := false
+ 	defineCursor := file.Syntax.NewDefineCursor()
++	active, known := m.options.ActiveIncludes[file.canonical]
+ 	for _, node := range nodes {
+ 		if err := m.ctx.Err(); err != nil {
+ 			return err
+@@ -170,12 +171,12 @@ func (m *Model) resolveFileIncludes(file *File) error {
+ 			defineCursor = file.Syntax.NewDefineCursor()
+ 			dirty = false
+ 		}
+-		if file.Syntax.Inactive(node) {
++		if (known && !active[node.Start()]) || (!known && file.Syntax.Inactive(node)) {
+ 			continue
+ 		}
+ 		rawPath := strings.TrimSpace(node.Field("path").Text())
+ 		path := includePath(rawPath)
+-		include := &Include{Node: node.Pointer(), Path: path, Optional: node.Kind() == parser.KindDirectiveTryInclude, Uncertain: file.Syntax.Uncertain(node), syntax: node}
++		include := &Include{Node: node.Pointer(), Path: path, Optional: node.Kind() == parser.KindDirectiveTryInclude, Uncertain: !known && file.Syntax.Uncertain(node), syntax: node}
+ 		file.Includes = append(file.Includes, include)
+ 		if path == "" || include.Uncertain {
+ 			continue
+@@ -218,12 +219,23 @@ func (m *Model) resolveFileIncludes(file *File) error {
  			}
  			m.options.ParseCache.putSemantic(file.canonical, file.sourceHash, file.defines.definesKey, file.complete, file.snapshotsKey, file.Semantic)
  		}
@@ -3003,7 +3131,29 @@
  		file.resolved = true
 --- a/vendor/github.com/pawnkit/pawnlint/pkg/project/model.go
 +++ b/vendor/github.com/pawnkit/pawnlint/pkg/project/model.go
-@@ -205,6 +205,7 @@ type physicalFile struct {
+@@ -5,7 +5,9 @@ import (
+ 	"context"
+ 	"crypto/sha256"
+ 	"encoding/binary"
++	"maps"
+ 	"path/filepath"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -41,6 +43,11 @@ type Options struct {
+ 	// RootParsed reuses a parsed root whose source matches the provided source.
+ 	RootParsed     *parser.File
+ 	IncludeSources []Source
++	// QuotedRoot is the compiler working directory for quoted includes.
++	QuotedRoot string
++	// ActiveIncludes maps canonical file paths to active directive offsets
++	// from the same preprocessing pass. Absent files use local walk state.
++	ActiveIncludes map[string]map[int]bool
+ }
+ 
+ type TimingStage string
+@@ -205,6 +212,7 @@ type physicalFile struct {
  	parsed      *parser.File
  	compact     *parser.CompactFile
  	compactTree *syntax.CompactTree
@@ -3011,6 +3161,35 @@
  	lineTable   *sourceinfo.LineTable
  	syntaxIndex *walk.Index
  }
+@@ -290,7 +298,7 @@ func BuildContext(ctx context.Context, sources []Source, options Options) (*Mode
+ 		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
+-		file, err := model.addFile(source.Path, source.Content, true, rootEnvironment, "")
++		file, err := model.addFile(source.Path, source.Content, true, rootEnvironment, options.QuotedRoot)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -389,6 +397,19 @@ func modelCacheKey(sources []Source, options Options) [sha256.Size]byte {
+ 		}
+ 		_, _ = hash.Write([]byte{0})
+ 	}
++	// The same source can select different includes under different builds.
++	for _, path := range slices.Sorted(maps.Keys(options.ActiveIncludes)) {
++		writeModelKeyString(path)
++		offsets := slices.Sorted(maps.Keys(options.ActiveIncludes[path]))
++		var key [8]byte
++		binary.LittleEndian.PutUint64(key[:], uint64(len(offsets)))
++		_, _ = hash.Write(key[:])
++		for _, offset := range offsets {
++			binary.LittleEndian.PutUint64(key[:], uint64(offset))
++			_, _ = hash.Write(key[:])
++		}
++	}
++	writeModelKeyString(options.QuotedRoot)
+ 	writeModelKeyString(options.WorkingDir)
+ 	for _, path := range options.IncludePaths {
+ 		writeModelKeyString(path)
 --- a/vendor/github.com/pawnkit/pawn-parser/compact.go
 +++ b/vendor/github.com/pawnkit/pawn-parser/compact.go
 @@ -270,6 +270,7 @@ func parseCompactContext(
@@ -3210,3 +3389,98 @@
  	}
  	fragment := ParseCompact(source[currentRange.Start:currentRange.End], fragmentOptions)
  	fragmentIndex := BuildDeclarationIndex(fragment)
+--- a/vendor/github.com/pawnkit/pawn-project/project/project.go
++++ b/vendor/github.com/pawnkit/pawn-project/project/project.go
+@@ -24,6 +24,9 @@ import (
+ 
+ // Options configures [Load].
+ type Options struct {
++	// CompilerIncludes uses the direct compiler's search path, without
++	// package manager discovery. Explicit SDK directories remain available.
++	CompilerIncludes bool
+ 	// Profile contains profile, build, and runtime overrides.
+ 	Profile profile.Options
+ 	// ManagedIncludeRoots contains absolute include roots supplied by tools.
+@@ -71,15 +74,29 @@ func Load(reg *source.Registry, fsys fsx.FS, start string, opts Options) (*Proje
+ 	if err != nil {
+ 		return nil, fmt.Errorf("project: resolving paths: %w", err)
+ 	}
+-	resolved.IncludeRoots, err = projectIncludeRoots(
+-		fsys, reg, root.Dir, boundary, resolved.Entry, selection, resolved.IncludeRoots, m.Dependencies, opts.ManagedIncludeRoots,
+-	)
++	if opts.CompilerIncludes {
++		if selection.Build != nil && selection.Build.Input != "" {
++			resolved.Entry, err = paths.JoinWithin(root.Dir, boundary, selection.Build.Input)
++			if err != nil {
++				return nil, fmt.Errorf("project: resolving build input: %w", err)
++			}
++		}
++		resolved.IncludeRoots, err = compilerIncludeRoots(resolved, selection.Build, opts.ManagedIncludeRoots)
++	} else {
++		resolved.IncludeRoots, err = projectIncludeRoots(
++			fsys, reg, root.Dir, boundary, resolved.Entry, selection, resolved.IncludeRoots, m.Dependencies, opts.ManagedIncludeRoots,
++		)
++	}
+ 	if err != nil {
+ 		return nil, fmt.Errorf("project: resolving includes: %w", err)
+ 	}
+ 
+ 	var quotedRoots []string
+-	if resolved.Entry != "" {
++	if opts.CompilerIncludes {
++		// -D sets the working directory for quoted lookups before the
++		// including file's directory and the ordered -i arguments.
++		quotedRoots = []string{resolved.Root}
++	} else if resolved.Entry != "" {
+ 		quotedRoots = append(quotedRoots, pathutil.Dir(resolved.Entry))
+ 	}
+ 
+@@ -109,6 +126,48 @@ func Load(reg *source.Registry, fsys fsx.FS, start string, opts Options) (*Proje
+ 	return p, nil
+ }
+ 
++// Match ompide's compiler argument order. SDK inputs can live outside the
++// workspace. Only explicitly named directories are added to the search.
++func compilerIncludeRoots(resolved paths.Resolved, build *manifest.Build, managed []string) ([]string, error) {
++	var roots []string
++	add := func(dir string) {
++		if dir == "" {
++			return
++		}
++		if !pathutil.IsAbs(dir) {
++			dir = pathutil.Join(resolved.Root, dir)
++		}
++		dir = pathutil.Clean(dir)
++		roots = appendUnique(roots, dir)
++	}
++	if build != nil {
++		for _, arg := range build.Args {
++			if dir, ok := strings.CutPrefix(arg, "-i"); ok {
++				add(dir)
++			}
++		}
++	}
++	add(resolved.Root)
++	if resolved.Entry != "" {
++		add(pathutil.Dir(resolved.Entry))
++	}
++	for _, dir := range resolved.IncludeRoots {
++		add(dir)
++	}
++	if build != nil {
++		for _, dir := range build.Includes {
++			add(dir)
++		}
++	}
++	for _, dir := range managed {
++		if !pathutil.IsAbs(dir) {
++			return nil, fmt.Errorf("managed include root %q must be absolute", dir)
++		}
++		add(dir)
++	}
++	return roots, nil
++}
++
+ func projectIncludeRoots(
+ 	fsys fsx.FS,
+ 	reg *source.Registry,

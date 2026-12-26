@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.33.75-pawnide.18",
+  "version": "0.33.75-pawnide.19",
   "goVersion": "go1.27.3",
   "minimumGoVersion": "go1.26.5",
   "source": {
@@ -11,11 +11,11 @@
   },
   "patch": {
     "path": "patches/pawnlsp-open-overlays.patch",
-    "sha256": "f78ca8699ca53b7fee9a3c1005dd372f8d0a6fcfe492e2c75e822e9d2341eb22"
+    "sha256": "8dead033c2ee789a07f11578c7175f3650704ce0c6e4ba7af01f8e32ebe78374"
   },
   "modulePatch": {
     "path": "patches/pawnkit-compatibility.patch",
-    "sha256": "eeed173c8c947502b05e39670e293aa8e9fa699637dcd62c80086fb60841d6f4",
+    "sha256": "0c4b2de8824482308ed8d6507d7d91bca5d62007e93fc36fdf3c5bbb1adcd6d3",
     "modules": [
       "github.com/pawnkit/pawn-analysis",
       "github.com/pawnkit/pawn-parser",

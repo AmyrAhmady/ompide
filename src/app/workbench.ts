@@ -161,7 +161,7 @@ export class Workbench {
 
   private language?: LanguageSession;
 
-  private languageRoot?: string;
+  private languageKey?: string;
 
   private languageQueue: Promise<void> = Promise.resolve();
 
@@ -247,8 +247,8 @@ export class Workbench {
         if (changesFiles) {
           for (const document of this.documents.values())
             await this.reconcileDocument(document);
-          await this.restartLanguage();
           this.update({ project: undefined, selectedBuild: "" });
+          await this.restartLanguage();
         }
       } finally {
         this.codeEditor?.updateOptions({ readOnly: false });
@@ -817,14 +817,22 @@ export class Workbench {
   async selectProject(path: string): Promise<void> {
     if (building(this.state.build)) throw { code: "buildBusy" };
     const generation = ++this.projectGeneration;
+    const resetBuild = !!this.state.selectedBuild;
     this.update({ project: undefined, selectedBuild: "" });
+    if (resetBuild) await this.ensureLanguage();
     const project = await native.inspectProject(path);
     if (generation === this.projectGeneration)
       this.update({ project, selectedBuild: "" });
   }
 
   selectBuild(selectedBuild: string): void {
-    if (!building(this.state.build)) this.update({ selectedBuild });
+    if (
+      building(this.state.build) ||
+      selectedBuild === this.state.selectedBuild
+    )
+      return;
+    this.update({ selectedBuild });
+    void this.ensureLanguage().catch(this.report);
   }
 
   async saveProjectConfiguration(
@@ -1649,7 +1657,14 @@ export class Workbench {
                 )
               )
             : undefined);
-        if (!desktop || !root || this.languageRoot === root) return;
+        if (!desktop || !root) return;
+        const { project, selectedBuild } = this.state;
+        const build =
+          project && selectedBuild
+            ? { buildRoot: project.project.root, buildName: selectedBuild }
+            : undefined;
+        const key = JSON.stringify([root, build]);
+        if (this.languageKey === key) return;
         await this.stopLanguage();
         const generation = this.languageGeneration;
         this.update({
@@ -1666,7 +1681,8 @@ export class Workbench {
               if (generation === this.languageGeneration)
                 this.update({ languageProgress: message });
             },
-            (uri) => !this.largeDocuments.has(Uri.parse(uri).toString())
+            (uri) => !this.largeDocuments.has(Uri.parse(uri).toString()),
+            build
           );
           if (generation !== this.languageGeneration || this.closingWindow) {
             await session.stop();
@@ -1674,7 +1690,7 @@ export class Workbench {
           }
           this.language = session;
           this.sessionDocuments = new Set([...this.documents.keys()]);
-          this.languageRoot = root;
+          this.languageKey = key;
           this.update({
             status: t("status.connected"),
             languagePhase: "ready",
@@ -1704,7 +1720,7 @@ export class Workbench {
     this.cancelSymbols();
     const session = this.language;
     this.language = undefined;
-    this.languageRoot = undefined;
+    this.languageKey = undefined;
     this.update({
       status: t("status.ready"),
       languagePhase: "stopped",
@@ -1716,7 +1732,7 @@ export class Workbench {
 
   private languageClosed(generation: number): void {
     if (generation !== this.languageGeneration || this.closingWindow) return;
-    this.languageRoot = undefined;
+    this.languageKey = undefined;
     const delay = this.recovery.next();
     this.update({
       status: t(delay === undefined ? "status.crashLoop" : "status.recovering"),
