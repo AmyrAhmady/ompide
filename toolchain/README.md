@@ -25,7 +25,7 @@ prepared from the compiler archive. The license texts must accompany packaging.
 
 ## Patched language server
 
-The bundled server is `0.33.75-pawnide.19`, based on the upstream v0.33.75 commit
+The bundled server is `0.33.75-pawnide.20`, based on the upstream v0.33.75 commit
 listed above. It remains the real PawnKit executable over standard LSP. The patch
 in `patches/pawnlsp-open-overlays.patch` makes document analysis use unsaved include
 buffers, invalidates affected open parents on include open/change/close, and
@@ -182,6 +182,12 @@ Selecting a named build restarts the language session with its entry, paths
 and constants. Pawnlint uses the preprocessor's active include directives
 when the supplied analysis is complete and matches the document. It still
 reports missing headers and conflicting matches in active branches.
+
+Version `.20` recognizes calls to macros from headers that generate complete
+functions. Adjacent calls stay separate in the source tree used by pawnlint,
+so the second call no longer looks like a recursive function body. The
+preprocessor also evaluates tagged values such as `Kind:17` in `#if` and
+`#elseif` expressions, including tags introduced by macro expansion.
 
 The dependency patch at `patches/pawnkit-compatibility.patch` is pinned by
 checksum in `pawnlsp-build.json`. It covers external SDK paths in pawn-project,

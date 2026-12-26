@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "version": "0.33.75-pawnide.19",
+  "version": "0.33.75-pawnide.20",
   "goVersion": "go1.27.3",
   "minimumGoVersion": "go1.26.5",
   "source": {
@@ -15,7 +15,7 @@
   },
   "modulePatch": {
     "path": "patches/pawnkit-compatibility.patch",
-    "sha256": "0c4b2de8824482308ed8d6507d7d91bca5d62007e93fc36fdf3c5bbb1adcd6d3",
+    "sha256": "631ff7b0431b98ad1e49c977351cb8a1cb308da67cc5ca987e98a4f0dab53b03",
     "modules": [
       "github.com/pawnkit/pawn-analysis",
       "github.com/pawnkit/pawn-parser",
